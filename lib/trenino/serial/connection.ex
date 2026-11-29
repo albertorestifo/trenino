@@ -29,9 +29,10 @@ defmodule Trenino.Serial.Connection do
   # Default GenServer.call timeout for blocking public API calls (ms).
   # Overridable via Application env for tests.
   @default_call_timeout_ms 5_000
-  # How long list_ports/0 waits for the enumeration task. The helper gives up
-  # after 5s by itself, so this only fires if the task is stuck past that.
-  @enumerate_task_timeout_ms 7_000
+  # Safety net for list_ports/0. The helper's own 5s timeout starts only once
+  # its port has opened, and opening it can itself take seconds while
+  # antivirus scans the executable, so leave plenty of room for both.
+  @enumerate_task_timeout_ms 15_000
   # Scan interval while port enumeration keeps failing (helper cannot run).
   @enumerate_failure_scan_interval_ms 30_000
 
@@ -530,17 +531,30 @@ defmodule Trenino.Serial.Connection do
     end
   end
 
-  # Anything else is a stray message, for example a late reply from a call
-  # that already timed out. Crashing here would drop every open device.
+  # Crashing on a stray message would drop every open device, so ignore it.
+  # Late port data (a helper reply after its caller gave up) is expected
+  # noise. Anything else is logged as an error so it still reaches Sentry,
+  # with only the message's shape: its contents may hold device details.
   @impl true
-  def handle_info(message, state) do
-    Logger.warning(
-      "Serial connection ignored an unexpected message: " <>
-        inspect(message, limit: 10, printable_limit: 100)
-    )
-
+  def handle_info({port, {:data, _data}}, state) when is_port(port) do
+    Logger.warning("Serial connection ignored late data from a closed port")
     {:noreply, state}
   end
+
+  def handle_info(message, state) do
+    Logger.error("Serial connection ignored an unexpected message: #{message_shape(message)}")
+    {:noreply, state}
+  end
+
+  defp message_shape(message) when is_tuple(message) and tuple_size(message) > 0 do
+    case elem(message, 0) do
+      tag when is_atom(tag) -> "{#{inspect(tag)}, ...} (#{tuple_size(message)} elements)"
+      _ -> "tuple of #{tuple_size(message)} elements"
+    end
+  end
+
+  defp message_shape(message) when is_atom(message), do: inspect(message)
+  defp message_shape(_message), do: "non-tuple term"
 
   defp handle_uart_down(state, port, reason) do
     case State.get(state, port) do

@@ -112,7 +112,8 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
     log =
       capture_log(fn ->
         tick(pid)
-        # The stray message is queued behind the tick's sync; sync once more.
+        # Without the enumeration task the stray reply would reach Connection
+        # after the tick's sync, so sync once more.
         :sys.get_state(pid)
       end)
 
@@ -121,20 +122,39 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
     refute log =~ "[error]"
   end
 
-  test "ignores an unexpected message instead of crashing" do
+  test "ignores late data from a closed port instead of crashing" do
     pid = start_supervised!(Connection)
     ref = Process.monitor(pid)
+    closed_port = Port.open({:spawn, "true"}, [])
+    Port.close(closed_port)
 
     log =
       capture_log(fn ->
-        send(pid, {make_ref(), {:data, "stray"}})
+        send(pid, {closed_port, {:data, "late enumerate reply"}})
         :sys.get_state(pid)
       end)
 
     refute_received {:DOWN, ^ref, :process, ^pid, _}
     assert Process.alive?(pid)
-    assert log =~ "ignored an unexpected message"
+    assert log =~ "ignored late data from a closed port"
     refute log =~ "[error]"
+  end
+
+  test "reports any other unexpected message by its shape only" do
+    pid = start_supervised!(Connection)
+    ref = Process.monitor(pid)
+
+    log =
+      capture_log(fn ->
+        send(pid, {:mystery, "C:\\Users\\someone\\secret"})
+        :sys.get_state(pid)
+      end)
+
+    refute_received {:DOWN, ^ref, :process, ^pid, _}
+    assert Process.alive?(pid)
+    assert log =~ "[error]"
+    assert log =~ "{:mystery, ...} (2 elements)"
+    refute log =~ "someone"
   end
 
   describe "enumerate_ports/0 and list_ports/0" do
@@ -165,6 +185,13 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
 
       assert {:ok, %{}} = Connection.list_ports()
       refute_received {^stray_port, {:data, _}}
+    end
+
+    test "return an error instead of exiting when the enumeration task exits" do
+      stub(Circuits.UART, :enumerate, fn -> exit(:helper_gone) end)
+
+      assert {:error, %ErlangError{original: {:enumerate_exited, :helper_gone}}} =
+               Connection.list_ports()
     end
 
     test "still raise the test-suite hardware guard" do
