@@ -91,7 +91,7 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       # like a circuits_uart helper that hangs for its 5s timeout.
       stub(Circuits.UART, :enumerate, fn ->
         if Agent.get_and_update(calls, &{&1, &1 + 1}) == 0 do
-          send(test_pid, :enumerating)
+          send(test_pid, {:enumerating, self()})
 
           receive do
             :continue -> %{}
@@ -103,12 +103,13 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
 
       pid = start_connection()
       send(pid, :discover)
-      assert_receive :enumerating, 1_000
+      # Enumeration runs in a task that Connection waits on.
+      assert_receive {:enumerating, enumerator}, 1_000
 
       # config/test.exs sets the call timeout to 500ms.
       assert {:error, :timeout} = Connection.request_upload_access("COM9")
 
-      send(pid, :continue)
+      send(enumerator, :continue)
 
       assert {:ok, token} = Connection.request_upload_access("COM9")
       assert :ok = Connection.release_upload_access("COM9", token)
