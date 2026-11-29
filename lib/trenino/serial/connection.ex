@@ -29,6 +29,10 @@ defmodule Trenino.Serial.Connection do
   # Default GenServer.call timeout for blocking public API calls (ms).
   # Overridable via Application env for tests.
   @default_call_timeout_ms 5_000
+  # Safety net for list_ports/0. The helper's own 5s timeout starts only once
+  # its port has opened, and opening it can itself take seconds while
+  # antivirus scans the executable, so leave plenty of room for both.
+  @enumerate_task_timeout_ms 15_000
   # Scan interval while port enumeration keeps failing (helper cannot run).
   @enumerate_failure_scan_interval_ms 30_000
 
@@ -103,12 +107,42 @@ defmodule Trenino.Serial.Connection do
   exits without replying (its 5s timeout then closes an already-closed port,
   raising `ArgumentError`), this returns `{:error, exception}`. Callers decide
   how to log it: the discovery poll runs every couple of seconds.
+
+  The helper runs in a short-lived task. Its port is owned by the process that
+  calls `Circuits.UART.enumerate/0`, and a reply that arrives just after the
+  helper's 5s timeout stays in that process's mailbox as a stray
+  `{port, {:data, _}}` message. Running it in a task means that message dies
+  with the task instead of reaching the caller (it crashed this GenServer).
   """
   @spec list_ports() :: {:ok, %{String.t() => map()}} | {:error, Exception.t()}
   def list_ports do
+    task = Task.Supervisor.async_nolink(Trenino.TaskSupervisor, &enumerate_in_task/0)
+
+    case Task.yield(task, @enumerate_task_timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {:ok, ports}} ->
+        {:ok, ports}
+
+      {:ok, {:error, exception}} ->
+        {:error, exception}
+
+      {:ok, {:raise, exception, stacktrace}} ->
+        reraise exception, stacktrace
+
+      {:exit, reason} ->
+        {:error, %ErlangError{original: {:enumerate_exited, reason}}}
+
+      nil ->
+        {:error, %ErlangError{original: :enumerate_timeout}}
+    end
+  end
+
+  defp enumerate_in_task do
     {:ok, UART.enumerate()}
   rescue
     e in [ArgumentError, ErlangError] -> {:error, e}
+    # Anything else (the test-suite hardware guard included) is re-raised in
+    # the caller, as before enumeration ran in a task.
+    e -> {:raise, e, __STACKTRACE__}
   end
 
   defp ignored_port?(port) do
@@ -496,6 +530,31 @@ defmodule Trenino.Serial.Connection do
         {:noreply, state}
     end
   end
+
+  # Crashing on a stray message would drop every open device, so ignore it.
+  # Late port data (a helper reply after its caller gave up) is expected
+  # noise. Anything else is logged as an error so it still reaches Sentry,
+  # with only the message's shape: its contents may hold device details.
+  @impl true
+  def handle_info({port, {:data, _data}}, state) when is_port(port) do
+    Logger.warning("Serial connection ignored late data from a closed port")
+    {:noreply, state}
+  end
+
+  def handle_info(message, state) do
+    Logger.error("Serial connection ignored an unexpected message: #{message_shape(message)}")
+    {:noreply, state}
+  end
+
+  defp message_shape(message) when is_tuple(message) and tuple_size(message) > 0 do
+    case elem(message, 0) do
+      tag when is_atom(tag) -> "{#{inspect(tag)}, ...} (#{tuple_size(message)} elements)"
+      _ -> "tuple of #{tuple_size(message)} elements"
+    end
+  end
+
+  defp message_shape(message) when is_atom(message), do: inspect(message)
+  defp message_shape(_message), do: "non-tuple term"
 
   defp handle_uart_down(state, port, reason) do
     case State.get(state, port) do

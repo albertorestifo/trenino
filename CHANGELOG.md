@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Connected controllers no longer all disconnect at once when listing serial ports is slow,
+  for example while antivirus scans the app right after an update.
+
 ## [0.9.3] - 2026-11-28
 
 ### Added

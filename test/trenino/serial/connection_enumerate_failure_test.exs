@@ -100,6 +100,63 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
     assert Map.has_key?(state.ports, @port)
   end
 
+  test "survives a late helper reply arriving during a scan" do
+    stub(Circuits.UART, :enumerate, fn ->
+      send(self(), {make_ref(), {:data, "late enumerate reply"}})
+      %{}
+    end)
+
+    pid = start_supervised!(Connection)
+    ref = Process.monitor(pid)
+
+    log =
+      capture_log(fn ->
+        tick(pid)
+        # Without the enumeration task the stray reply would reach Connection
+        # after the tick's sync, so sync once more.
+        :sys.get_state(pid)
+      end)
+
+    refute_received {:DOWN, ^ref, :process, ^pid, _}
+    assert Process.alive?(pid)
+    refute log =~ "[error]"
+  end
+
+  test "ignores late data from a closed port instead of crashing" do
+    pid = start_supervised!(Connection)
+    ref = Process.monitor(pid)
+    closed_port = Port.open({:spawn, "true"}, [])
+    Port.close(closed_port)
+
+    log =
+      capture_log(fn ->
+        send(pid, {closed_port, {:data, "late enumerate reply"}})
+        :sys.get_state(pid)
+      end)
+
+    refute_received {:DOWN, ^ref, :process, ^pid, _}
+    assert Process.alive?(pid)
+    assert log =~ "ignored late data from a closed port"
+    refute log =~ "[error]"
+  end
+
+  test "reports any other unexpected message by its shape only" do
+    pid = start_supervised!(Connection)
+    ref = Process.monitor(pid)
+
+    log =
+      capture_log(fn ->
+        send(pid, {:mystery, "C:\\Users\\someone\\secret"})
+        :sys.get_state(pid)
+      end)
+
+    refute_received {:DOWN, ^ref, :process, ^pid, _}
+    assert Process.alive?(pid)
+    assert log =~ "[error]"
+    assert log =~ "{:mystery, ...} (2 elements)"
+    refute log =~ "someone"
+  end
+
   describe "enumerate_ports/0 and list_ports/0" do
     test "return no ports instead of raising when the helper exits" do
       stub(Circuits.UART, :enumerate, helper_exits())
@@ -113,6 +170,28 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
 
       assert Connection.enumerate_ports() == []
       assert {:error, %ErlangError{original: :eacces}} = Connection.list_ports()
+    end
+
+    test "leave no late helper reply in the caller's mailbox" do
+      # The helper's reply can arrive just after Circuits.UART's 5s receive
+      # timeout. It is delivered to the process that ran enumerate/0, so the
+      # stub sends it to itself the same way.
+      stray_port = make_ref()
+
+      stub(Circuits.UART, :enumerate, fn ->
+        send(self(), {stray_port, {:data, <<?r, :erlang.term_to_binary(%{})::binary>>}})
+        %{}
+      end)
+
+      assert {:ok, %{}} = Connection.list_ports()
+      refute_received {^stray_port, {:data, _}}
+    end
+
+    test "return an error instead of exiting when the enumeration task exits" do
+      stub(Circuits.UART, :enumerate, fn -> exit(:helper_gone) end)
+
+      assert {:error, %ErlangError{original: {:enumerate_exited, :helper_gone}}} =
+               Connection.list_ports()
     end
 
     test "still raise the test-suite hardware guard" do
