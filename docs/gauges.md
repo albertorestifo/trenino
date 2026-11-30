@@ -71,7 +71,7 @@ train that uses it.
 3. Type the value the mark shows under **The dial shows** and click **Add point**. Add at
    least two points (2 to 32), for example the lowest and the highest mark; add more where
    the scale is not even.
-4. Pick the **Dial unit** (raw, m/s, km/h or mph).
+4. Pick the **Dial unit**: raw, a speed (m/s, km/h or mph) or a pressure (bar, kPa or psi).
 5. Click **Save, dial checked** once the points match the real dial. **Save draft** keeps
    them without enabling any train binding.
 6. Click **Done** to hand the gauge back to the train.
@@ -86,7 +86,8 @@ In the train editor, open **Gauge bindings** and click **Add gauge binding**:
 
 1. Choose the hardware gauge. It shows whether its dial is calibrated.
 2. Choose the simulator endpoint (through the API explorer) and the unit the simulator
-   reports. Raw only fits a raw dial.
+   reports. Speeds convert to speed dials and pressures to pressure dials; raw only fits
+   a raw dial.
 3. Save, and enable it once the gauge's dial is calibrated and reviewed.
 
 Multiplier, offset, absolute value, out-of-range handling and the stale time are under

@@ -30,7 +30,7 @@ Train Sim World ships with an External Interface API that Trenino uses to read a
 2. In the **General** tab, add `-HTTPAPI` to **Launch Options**
 3. Launch the game once — this generates the API key file
 
-On Windows, Trenino detects the API key automatically from `Documents\My Games\TrainSimWorld7\Saved\Config\CommAPIKey.txt`, falling back to the equivalent `TrainSimWorld6` folder. On other platforms, enter the key manually in **Settings** → Simulator Connection.
+On Windows, Trenino detects the API key automatically from `Documents\My Games\TrainSimWorld7\Saved\Config\CommAPIKey.txt`, falling back to the equivalent `TrainSimWorld6` folder. On other platforms, enter the key manually in **Settings** → Simulator Connection → **Train Sim World**.
 
 ## Firmware
 
@@ -56,9 +56,10 @@ Once Trenino is running and your hardware is connected:
 
 1. Start Train Sim World
 2. In Trenino, click the **Settings** gear icon (⚙) in the navigation bar
-3. Under **Simulator Connection**, the default URL is `http://localhost:31270` — change it if your simulator is on a different machine
-4. **Windows**: if the API key is found in your Train Simulator folder it's used automatically; otherwise enter it manually in the **API Key** field
-5. Click **Save** and verify the connection status in the nav bar shows "Connected"
+3. Under **Simulator Connection**, click **Train Sim World** to open its connection page
+4. The default URL is `http://localhost:31270` — change it if your simulator is on a different machine
+5. **Windows**: if the API key is found in your Train Sim World folder it's used automatically; otherwise enter it manually in the **API Key** field
+6. Click **Save and test connection** and check that the connection status in the nav bar shows "Connected"
 
 ### Step 2: Create Hardware Configuration
 
@@ -130,7 +131,7 @@ controller firmware 3.3.0 or newer. For wiring see [Physical gauges](gauges.md).
 - Ensure Train Sim World is running with `-HTTPAPI` in launch options
 - Check that no firewall is blocking port 31270
 - On Windows, verify `CommAPIKey.txt` exists under `Documents\My Games\TrainSimWorld7\Saved\Config` or `Documents\My Games\TrainSimWorld6\Saved\Config`; Trenino reads it automatically
-- Open **Settings** and check that the simulator URL is correct (default `http://localhost:31270`)
+- Open **Settings** → **Train Sim World** and check that the URL is correct (default `http://localhost:31270`)
 
 ### Device Not Found
 
