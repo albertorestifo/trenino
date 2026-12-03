@@ -31,7 +31,16 @@ defmodule TreninoWeb.ConfigurationValueThrottleTest do
        ]}
     )
 
-    %{view: view, lever: lever, button: button}
+    %{view: view, device: device, lever: lever, button: button}
+  end
+
+  defp connected(device) do
+    %DeviceConnection{
+      port: @port,
+      status: :connected,
+      device_config_id: device.config_id,
+      device_version: "3.5.0"
+    }
   end
 
   defp value_cell(view, input), do: view |> element("#input-value-#{input.id}") |> render()
@@ -49,14 +58,63 @@ defmodule TreninoWeb.ConfigurationValueThrottleTest do
     assert has_element?(view, "#input-throttled-#{lever.id}", "Throttled")
   end
 
-  test "a button press and release are both shown and never marked",
-       %{view: view, button: button} do
-    send(view.pid, {:input_value_updated, @port, button.pin, 1})
-    assert value_cell(view, button) =~ "Pressed"
+  test "a button shows every press and release at once and is never marked",
+       %{view: view, button: button, lever: lever} do
+    # A busy lever must not delay the button.
+    for value <- 1..10, do: send(view.pid, {:input_value_updated, @port, lever.pin, value})
 
-    send(view.pid, {:input_value_updated, @port, button.pin, 0})
+    for _ <- 1..3 do
+      send(view.pid, {:input_value_updated, @port, button.pin, 1})
+      assert value_cell(view, button) =~ "Pressed"
+      send(view.pid, {:input_value_updated, @port, button.pin, 0})
+      assert value_cell(view, button) =~ "Released"
+    end
+
     send(view.pid, :flush_input_values)
-    assert value_cell(view, button) =~ "Released"
     refute has_element?(view, "#input-throttled-#{button.id}")
+  end
+
+  test "applying again does not deliver each value twice",
+       %{view: view, device: device, lever: lever} do
+    for _ <- 1..3, do: send(view.pid, {:configuration_applied, @port, device, device.config_id})
+    send(view.pid, {:devices_updated, []})
+    send(view.pid, {:devices_updated, [connected(device)]})
+    render(view)
+
+    topic = "hardware:input_values:#{@port}"
+    Phoenix.PubSub.broadcast(Trenino.PubSub, topic, {:input_value_updated, @port, lever.pin, 10})
+    Phoenix.PubSub.broadcast(Trenino.PubSub, topic, {:input_value_updated, @port, lever.pin, 20})
+    assert value_cell(view, lever) =~ "10"
+
+    # One held value is a short delay. A second copy of it would count as throttling.
+    send(view.pid, :flush_input_values)
+    assert value_cell(view, lever) =~ "20"
+    refute has_element?(view, "#input-throttled-#{lever.id}")
+  end
+
+  test "values from another controller are ignored", %{view: view, lever: lever} do
+    send(view.pid, {:input_value_updated, "/dev/other", lever.pin, 777})
+    refute value_cell(view, lever) =~ "777"
+  end
+
+  test "a value held when the controller goes away never shows",
+       %{view: view, device: device, lever: lever} do
+    for value <- 100..400, do: send(view.pid, {:input_value_updated, @port, lever.pin, value})
+    send(view.pid, :flush_input_values)
+    assert has_element?(view, "#input-throttled-#{lever.id}")
+
+    for value <- 500..600, do: send(view.pid, {:input_value_updated, @port, lever.pin, value})
+    send(view.pid, {:devices_updated, []})
+    send(view.pid, :flush_input_values)
+
+    refute value_cell(view, lever) =~ "600"
+    refute has_element?(view, "#input-throttled-#{lever.id}")
+
+    # Back on the same port: values show again, without the old label.
+    send(view.pid, {:devices_updated, [connected(device)]})
+    send(view.pid, {:input_value_updated, @port, lever.pin, 42})
+    send(view.pid, :flush_input_values)
+    assert value_cell(view, lever) =~ "42"
+    refute has_element?(view, "#input-throttled-#{lever.id}")
   end
 end

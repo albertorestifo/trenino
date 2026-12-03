@@ -76,6 +76,8 @@ defmodule TreninoWeb.SelectorSetupTest do
   # Readings reach the wizard through the page, once it watches the input.
   defp read(view, ctx, raw) do
     send(view.pid, {:input_value_updated, ctx.port, ctx.input.pin, raw})
+    # Readings after the first wait for the page's timer; the test fires it by hand.
+    send(view.pid, :flush_selector_reading)
     settle(view)
   end
 

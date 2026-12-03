@@ -416,6 +416,7 @@ defmodule Trenino.Hardware do
   defdelegate apply_configuration(port, device_id), to: Trenino.Hardware.ConfigurationManager
   defdelegate subscribe_configuration(), to: Trenino.Hardware.ConfigurationManager
   defdelegate subscribe_input_values(port), to: Trenino.Hardware.ConfigurationManager
+  defdelegate unsubscribe_input_values(port), to: Trenino.Hardware.ConfigurationManager
   defdelegate subscribe_raw_samples(port), to: Trenino.Hardware.ConfigurationManager
   defdelegate unsubscribe_raw_samples(port), to: Trenino.Hardware.ConfigurationManager
   defdelegate get_input_values(port), to: Trenino.Hardware.ConfigurationManager

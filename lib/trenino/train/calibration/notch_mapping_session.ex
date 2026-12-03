@@ -213,7 +213,11 @@ defmodule Trenino.Train.Calibration.NotchMappingSession do
       # Lever-level: the override is only accepted when this is true
       direction_overridable: false,
       preview_cache: nil,
-      result: nil
+      result: nil,
+      # :sample_updated is broadcast at most once per interval: `sample_timer` is true
+      # while one is running, `sample_dirty` when a value arrived since the last one.
+      sample_timer: false,
+      sample_dirty: false
     ]
   end
 
@@ -638,13 +642,22 @@ defmodule Trenino.Train.Calibration.NotchMappingSession do
   end
 
   @impl true
+  def handle_info(
+        :flush_sample,
+        %State{sample_dirty: true, current_step: {:mapping_notch, _idx}} = state
+      ) do
+    {:noreply, broadcast_sample(%{state | sample_timer: false})}
+  end
+
+  def handle_info(:flush_sample, %State{} = state),
+    do: {:noreply, %{state | sample_timer: false, sample_dirty: false}}
+
+  @impl true
   def handle_info({:input_value_updated, _port, pin, raw_value}, %State{pin: pin} = state) do
     case state.current_step do
       {:mapping_notch, _idx} ->
         calibrated = Calculator.normalize(raw_value, state.calibration)
-        new_state = update_mapping_sample(state, calibrated)
-        broadcast_event(new_state, :sample_updated)
-        {:noreply, new_state}
+        {:noreply, state |> update_mapping_sample(calibrated) |> broadcast_sample()}
 
       _ ->
         {:noreply, state}
@@ -889,6 +902,20 @@ defmodule Trenino.Train.Calibration.NotchMappingSession do
   end
 
   defp calibrated_to_normalized(_min, _max, _total_travel, _inverted), do: {0.0, 0.0}
+
+  # A moving lever sends hundreds of values a second and each broadcast re-renders the
+  # wizard. The first value goes out at once, the rest at most once per interval, the
+  # newest last.
+  defp broadcast_sample(%State{sample_timer: true} = state), do: %{state | sample_dirty: true}
+
+  defp broadcast_sample(%State{} = state) do
+    broadcast_event(state, :sample_updated)
+    Process.send_after(self(), :flush_sample, sample_interval_ms())
+    %{state | sample_timer: true, sample_dirty: false}
+  end
+
+  defp sample_interval_ms,
+    do: Application.get_env(:trenino, :notch_sample_broadcast_interval_ms, 50)
 
   defp broadcast_event(%State{} = state, event) do
     Phoenix.PubSub.broadcast(

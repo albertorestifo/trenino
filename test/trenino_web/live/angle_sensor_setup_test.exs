@@ -103,6 +103,26 @@ defmodule TreninoWeb.AngleSensorSetupTest do
     assert has_element?(view, "#inputs td", "90.00°")
   end
 
+  test "a reading held back before the failure does not hide it", %{conn: conn, device: device} do
+    {:ok, input} =
+      Hardware.create_input(device.id, %{
+        input_type: :analog,
+        sensor: :mt6701,
+        i2c_address: 0x46
+      })
+
+    {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
+    send(view.pid, {:devices_updated, [connected(device.config_id)]})
+
+    # The second reading waits for the page's next update; the failure arrives first.
+    send(view.pid, {:input_value_updated, @port, input.pin, 4096})
+    send(view.pid, {:input_value_updated, @port, input.pin, 8192})
+    send(view.pid, {:i2c_module_failed, @port, 0x46, false})
+    send(view.pid, :flush_input_values)
+
+    assert has_element?(view, "#input-not-responding-#{input.id}", "Not responding")
+  end
+
   test "a module error from another controller is ignored", %{conn: conn, device: device} do
     {:ok, input} =
       Hardware.create_input(device.id, %{

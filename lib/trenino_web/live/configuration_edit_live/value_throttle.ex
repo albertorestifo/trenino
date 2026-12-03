@@ -4,16 +4,16 @@ defmodule TreninoWeb.ConfigurationEditLive.ValueThrottle do
 
   A controller can send a moving or noisy analog input 250 times a second, and each
   value used to re-render the page. The first value after a quiet spell is shown at
-  once (so a button press shows without delay); values that follow within
-  `interval_ms/0` are held, the newest per pin winning, and shown together when the
-  page calls `flush/2`.
+  once; values that follow within `interval_ms/0` are held, the newest per pin winning,
+  and shown together when the page calls `flush/2`. The page only passes analog
+  values through here: buttons change rarely and are shown as they arrive.
 
   A pin is *throttled* when a held value was replaced by a newer one before it could be
   shown. It stays so for `label_ms/0` after the last time that happened, so the label
   does not flicker.
   """
 
-  @interval_ms 100
+  @default_interval_ms 100
   @label_ms 1_000
 
   @type pin :: non_neg_integer()
@@ -29,7 +29,8 @@ defmodule TreninoWeb.ConfigurationEditLive.ValueThrottle do
 
   @doc "Time between two updates of the page, in ms."
   @spec interval_ms() :: pos_integer()
-  def interval_ms, do: @interval_ms
+  def interval_ms,
+    do: Application.get_env(:trenino, :input_value_display_interval_ms, @default_interval_ms)
 
   @doc "How long a pin stays marked as throttled after its last dropped value, in ms."
   @spec label_ms() :: pos_integer()
@@ -79,6 +80,26 @@ defmodule TreninoWeb.ConfigurationEditLive.ValueThrottle do
 
     {values, MapSet.new(Map.keys(throttled_at)), throttle}
   end
+
+  @doc """
+  Forgets the held value of one pin, for when something newer than it (a sensor
+  failure) is already on the page.
+  """
+  @spec discard(t(), pin()) :: t()
+  def discard(%__MODULE__{} = throttle, pin) do
+    %{
+      throttle
+      | pending: Map.delete(throttle.pending, pin),
+        dropped: MapSet.delete(throttle.dropped, pin)
+    }
+  end
+
+  @doc """
+  Forgets every held value and label, for when the controller changes or goes away.
+  A flush that is already due stays due, so the caller never runs two timers.
+  """
+  @spec reset(t()) :: t()
+  def reset(%__MODULE__{running: running}), do: %__MODULE__{running: running}
 
   @doc "True while a flush is due."
   @spec running?(t()) :: boolean()

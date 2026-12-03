@@ -97,6 +97,12 @@ defmodule Trenino.Hardware.ConfigurationManager do
     Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@input_values_topic}:#{port}")
   end
 
+  @doc "Stop receiving input value updates for a port (every subscription of the caller)."
+  @spec unsubscribe_input_values(String.t()) :: :ok
+  def unsubscribe_input_values(port) do
+    Phoenix.PubSub.unsubscribe(Trenino.PubSub, "#{@input_values_topic}:#{port}")
+  end
+
   @doc """
   Subscribe to raw samples for a specific port: `{:raw_sample, port, pin, value}`, about
   250 per second per input while its raw stream is on (see `SetRawStream`). They are

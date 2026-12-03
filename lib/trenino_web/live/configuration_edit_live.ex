@@ -147,7 +147,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp mount_existing(socket, config_id) do
     case Hardware.get_device_by_config_id(config_id) do
       {:ok, device} ->
-        maybe_subscribe_on_connect(socket, config_id)
+        socket = maybe_subscribe_on_connect(socket, config_id)
 
         {:ok, inputs} = Hardware.list_inputs(device.id)
         {:ok, matrices} = Hardware.list_matrices(device.id)
@@ -220,11 +220,38 @@ defmodule TreninoWeb.ConfigurationEditLive do
       Hardware.subscribe_configuration()
       # Gauges saved elsewhere (MCP, another tab) show up here too.
       Phoenix.PubSub.subscribe(Trenino.PubSub, "train:gauges:configuration")
-      active_port = find_active_port(config_id)
-      if active_port, do: Hardware.subscribe_input_values(active_port)
       Process.send_after(self(), :check_sensors, @sensor_check_ms)
+      watch_port(socket, find_active_port(config_id))
+    else
+      socket
     end
   end
+
+  # Input values come from one controller at a time. Subscribing twice to a port would
+  # deliver every value twice, so the page keeps a single subscription and moves it.
+  defp watch_port(socket, nil), do: socket
+
+  defp watch_port(socket, port) do
+    case socket.private[:watched_port] do
+      ^port ->
+        socket
+
+      previous ->
+        if previous, do: Hardware.unsubscribe_input_values(previous)
+        Hardware.subscribe_input_values(port)
+        put_private(socket, :watched_port, port)
+    end
+  end
+
+  # Values held for a controller that changed or went away must not show up later.
+  defp reset_value_throttle(socket) do
+    socket
+    |> put_private(:value_throttle, ValueThrottle.reset(value_throttle(socket)))
+    |> assign(:throttled_pins, MapSet.new())
+  end
+
+  defp analog_pin?(socket, pin),
+    do: Enum.any?(socket.assigns.inputs, &(&1.pin == pin and &1.input_type == :analog))
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do
@@ -255,6 +282,19 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   # The throttle lives in the socket's private data: changing it must not re-render.
   defp value_throttle(socket), do: socket.private[:value_throttle] || ValueThrottle.new()
+
+  defp throttle_input_value(socket, pin, value) do
+    case ValueThrottle.push(value_throttle(socket), pin, value) do
+      {:show, throttle} ->
+        Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
+
+        {:noreply,
+         socket |> put_private(:value_throttle, throttle) |> show_input_values(%{pin => value})}
+
+      {:hold, throttle} ->
+        {:noreply, put_private(socket, :value_throttle, throttle)}
+    end
+  end
 
   defp show_input_values(socket, values) when values == %{}, do: socket
 
@@ -1133,12 +1173,14 @@ defmodule TreninoWeb.ConfigurationEditLive do
   # Apply events are broadcast for every configuration; only react to this page's own.
   def handle_info({:configuration_applied, port, %{id: id} = device, _config_id}, socket)
       when id == socket.assigns.device.id do
-    # Subscribe to input values for the new active port
-    Hardware.subscribe_input_values(port)
     refresh_gauges(socket, :applied)
+
+    socket =
+      if port == socket.assigns.active_port, do: socket, else: reset_value_throttle(socket)
 
     {:noreply,
      socket
+     |> watch_port(port)
      |> assign(:device, device)
      |> assign(:new_mode, false)
      |> assign(:active_port, port)
@@ -1157,9 +1199,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   @impl true
-  def handle_info({:input_value_updated, _port, pin, value}, socket) do
-    # Track tested buttons for matrix (virtual pins >= 128) when pressed. Never throttled:
-    # a short press must count.
+  def handle_info({:input_value_updated, port, pin, value}, socket)
+      when port == socket.assigns.active_port do
+    # Track tested buttons for matrix (virtual pins >= 128) when pressed.
     socket =
       if pin >= 128 and value == 1 and socket.assigns.testing_matrix do
         update(socket, :matrix_tested_buttons, &MapSet.put(&1, pin))
@@ -1167,17 +1209,16 @@ defmodule TreninoWeb.ConfigurationEditLive do
         socket
       end
 
-    case ValueThrottle.push(value_throttle(socket), pin, value) do
-      {:show, throttle} ->
-        Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
-
-        {:noreply,
-         socket |> put_private(:value_throttle, throttle) |> show_input_values(%{pin => value})}
-
-      {:hold, throttle} ->
-        {:noreply, put_private(socket, :value_throttle, throttle)}
+    # Only analog inputs can flood the page. A button shows every press and release.
+    if analog_pin?(socket, pin) do
+      throttle_input_value(socket, pin, value)
+    else
+      {:noreply, show_input_values(socket, %{pin => value})}
     end
   end
+
+  # A value from a controller this page no longer shows.
+  def handle_info({:input_value_updated, _port, _pin, _value}, socket), do: {:noreply, socket}
 
   @impl true
   def handle_info(:flush_input_values, socket) do
@@ -1220,10 +1261,11 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
     socket =
       if active_port != socket.assigns.active_port do
-        if active_port do
-          Hardware.subscribe_input_values(active_port)
+        socket = reset_value_throttle(socket)
 
+        if active_port do
           socket
+          |> watch_port(active_port)
           |> assign(:active_port, active_port)
           |> assign_sensor_health()
         else
@@ -1329,7 +1371,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp mark_sensor_failed(socket, nil), do: socket
 
   defp mark_sensor_failed(socket, %Input{pin: pin}) do
+    # A reading held from before the failure must not bring the sensor back.
     socket
+    |> put_private(:value_throttle, ValueThrottle.discard(value_throttle(socket), pin))
     |> update(:sensor_health, &SensorHealth.failed(&1, pin))
     |> refresh_unresponsive()
   end

@@ -612,6 +612,25 @@ defmodule Trenino.Train.Calibration.NotchMappingSessionTest do
       NotchMappingSession.cancel(pid)
     end
 
+    test "a flood of input values is broadcast at a limited rate, newest last", context do
+      NotchMappingSession.subscribe(context.lever_config.id)
+      pid = start_session(context)
+      assert_receive {:session_started, _}
+
+      NotchMappingSession.start_mapping(pid)
+      assert_receive {:step_changed, _}
+
+      for raw <- 100..600, do: send(pid, {:input_value_updated, "/dev/test", 5, raw})
+
+      assert_receive {:sample_updated, first}
+      assert first.current_value == 0
+      assert_receive {:sample_updated, last}, 500
+      assert last.current_value == 500
+      refute_receive {:sample_updated, _}, 150
+
+      NotchMappingSession.cancel(pid)
+    end
+
     test "broadcasts mapping_result on completion", context do
       NotchMappingSession.subscribe(context.lever_config.id)
 
