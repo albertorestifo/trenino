@@ -111,6 +111,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :input_values, :map, required: true
   attr :active_port, :string, default: nil
   attr :unresponsive_pins, :any, default: MapSet.new()
+  attr :throttled_pins, :any, default: MapSet.new()
 
   def inputs_section(assigns) do
     ~H"""
@@ -131,6 +132,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
         input_values={@input_values}
         active_port={@active_port}
         unresponsive_pins={@unresponsive_pins}
+        throttled_pins={@throttled_pins}
       />
     </.config_section>
     """
@@ -140,6 +142,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :input_values, :map, required: true
   attr :active_port, :string, default: nil
   attr :unresponsive_pins, :any, default: MapSet.new()
+  attr :throttled_pins, :any, default: MapSet.new()
 
   defp inputs_table(assigns) do
     ~H"""
@@ -186,7 +189,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
               <.input_filtering :if={input.input_type == :analog} input={input} />
               <span :if={input.input_type != :analog} class="text-muted" aria-hidden="true">—</span>
             </td>
-            <td class="min-w-24">
+            <td id={"input-value-#{input.id}"} class="min-w-24">
               <span
                 :if={@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin)}
                 id={"input-not-responding-#{input.id}"}
@@ -203,6 +206,14 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
                 input_type={input.input_type}
                 angle_sensor={Input.angle_sensor(input)}
               />
+              <span
+                :if={@active_port != nil && MapSet.member?(@throttled_pins, input.pin)}
+                id={"input-throttled-#{input.id}"}
+                class="badge badge-soft badge-info badge-xs ml-1"
+                title="This input sends values faster than the page shows them. The page updates 10 times a second; nothing is lost for the simulator."
+              >
+                Throttled
+              </span>
             </td>
             <td>
               <.row_actions id={"input-actions-#{input.id}"} name={input_name(input)}>

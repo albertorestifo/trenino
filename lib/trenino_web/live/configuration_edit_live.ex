@@ -22,6 +22,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
   alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias TreninoWeb.ConfigurationEditLive.SensorHealth
+  alias TreninoWeb.ConfigurationEditLive.ValueThrottle
   alias TreninoWeb.MatrixTestWizard
 
   @sensor_check_ms 1_000
@@ -116,6 +117,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
      |> assign(:matrices, [])
      |> assign(:outputs, [])
      |> assign(:input_values, %{})
+     |> assign(:throttled_pins, MapSet.new())
      |> assign(:new_mode, true)
      |> assign(:active_port, nil)
      |> assign(:modal_open, false)
@@ -164,6 +166,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:matrices, matrices)
          |> assign(:outputs, outputs)
          |> assign(:input_values, input_values)
+         |> assign(:throttled_pins, MapSet.new())
          |> assign(:new_mode, false)
          |> assign(:active_port, active_port)
          |> assign(:modal_open, false)
@@ -249,6 +252,27 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+
+  # The throttle lives in the socket's private data: changing it must not re-render.
+  defp value_throttle(socket), do: socket.private[:value_throttle] || ValueThrottle.new()
+
+  defp show_input_values(socket, values) when values == %{}, do: socket
+
+  defp show_input_values(socket, values) do
+    now = now_ms()
+    pins = Map.keys(values)
+
+    socket
+    |> assign(:input_values, Map.merge(socket.assigns.input_values, values))
+    |> update(:sensor_health, fn health ->
+      Enum.reduce(pins, health, &SensorHealth.seen(&2, &1, now))
+    end)
+    |> then(fn socket ->
+      if Enum.any?(pins, &MapSet.member?(socket.assigns.unresponsive_pins, &1)),
+        do: update(socket, :unresponsive_pins, &MapSet.difference(&1, MapSet.new(pins))),
+        else: socket
+    end)
+  end
 
   # Nav component events
   @impl true
@@ -1134,21 +1158,43 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   @impl true
   def handle_info({:input_value_updated, _port, pin, value}, socket) do
-    new_values = Map.put(socket.assigns.input_values, pin, value)
-
-    socket =
-      socket
-      |> assign(:input_values, new_values)
-      |> update(:sensor_health, &SensorHealth.seen(&1, pin, now_ms()))
-      |> update(:unresponsive_pins, &MapSet.delete(&1, pin))
-
-    # Track tested buttons for matrix (virtual pins >= 128) when pressed
+    # Track tested buttons for matrix (virtual pins >= 128) when pressed. Never throttled:
+    # a short press must count.
     socket =
       if pin >= 128 and value == 1 and socket.assigns.testing_matrix do
         update(socket, :matrix_tested_buttons, &MapSet.put(&1, pin))
       else
         socket
       end
+
+    case ValueThrottle.push(value_throttle(socket), pin, value) do
+      {:show, throttle} ->
+        Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
+
+        {:noreply,
+         socket |> put_private(:value_throttle, throttle) |> show_input_values(%{pin => value})}
+
+      {:hold, throttle} ->
+        {:noreply, put_private(socket, :value_throttle, throttle)}
+    end
+  end
+
+  @impl true
+  def handle_info(:flush_input_values, socket) do
+    {values, throttled_pins, throttle} = ValueThrottle.flush(value_throttle(socket), now_ms())
+
+    if ValueThrottle.running?(throttle),
+      do: Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
+
+    socket =
+      socket
+      |> put_private(:value_throttle, throttle)
+      |> show_input_values(values)
+
+    socket =
+      if throttled_pins == socket.assigns.throttled_pins,
+        do: socket,
+        else: assign(socket, :throttled_pins, throttled_pins)
 
     {:noreply, socket}
   end
@@ -1382,6 +1428,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
           <.inputs_section
             inputs={@inputs}
             input_values={@input_values}
+            throttled_pins={@throttled_pins}
             active_port={@active_port}
             unresponsive_pins={@unresponsive_pins}
           />

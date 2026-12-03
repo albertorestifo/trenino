@@ -26,6 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The configuration page no longer locks up when an input sends values faster than a
+  browser can draw them. It shows at most 10 updates a second per input, and an input is
+  marked "Throttled" while that happens.
 - Connected controllers no longer all disconnect at once when listing serial ports is slow,
   for example while antivirus scans the app right after an update.
 
