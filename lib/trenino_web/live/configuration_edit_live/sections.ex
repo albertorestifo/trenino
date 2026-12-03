@@ -189,30 +189,35 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
               <.input_filtering :if={input.input_type == :analog} input={input} />
               <span :if={input.input_type != :analog} class="text-muted" aria-hidden="true">—</span>
             </td>
-            <td id={"input-value-#{input.id}"} class="min-w-24">
-              <span
-                :if={@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin)}
-                id={"input-not-responding-#{input.id}"}
-                class="badge badge-soft badge-warning badge-xs"
-                title="No reading from this sensor. Check its cable and address."
-              >
-                Not responding
+            <td id={"input-value-#{input.id}"} class="whitespace-nowrap">
+              <%!-- Fixed slots: the label must not move the value or resize the row. --%>
+              <span class="inline-block min-w-28 align-middle">
+                <span
+                  :if={@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin)}
+                  id={"input-not-responding-#{input.id}"}
+                  class="badge badge-soft badge-warning badge-xs"
+                  title="No reading from this sensor. Check its cable and address."
+                >
+                  Not responding
+                </span>
+                <.input_value
+                  :if={!(@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin))}
+                  raw_value={Map.get(@input_values, input.pin)}
+                  calibration={input.calibration}
+                  active={@active_port != nil}
+                  input_type={input.input_type}
+                  angle_sensor={Input.angle_sensor(input)}
+                />
               </span>
-              <.input_value
-                :if={!(@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin))}
-                raw_value={Map.get(@input_values, input.pin)}
-                calibration={input.calibration}
-                active={@active_port != nil}
-                input_type={input.input_type}
-                angle_sensor={Input.angle_sensor(input)}
-              />
-              <span
-                :if={@active_port != nil && MapSet.member?(@throttled_pins, input.pin)}
-                id={"input-throttled-#{input.id}"}
-                class="badge badge-soft badge-info badge-xs ml-1"
-                title="This input sends values faster than the page shows them. The page updates 10 times a second; nothing is lost for the simulator."
-              >
-                Throttled
+              <span :if={input.input_type == :analog} class="inline-block w-20 align-middle">
+                <span
+                  :if={@active_port != nil && MapSet.member?(@throttled_pins, input.pin)}
+                  id={"input-throttled-#{input.id}"}
+                  class="badge badge-soft badge-info badge-xs"
+                  title="This input sends values faster than the page shows them. The page updates 10 times a second; nothing is lost for the simulator."
+                >
+                  Throttled
+                </span>
               </span>
             </td>
             <td>
