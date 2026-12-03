@@ -107,7 +107,7 @@ defmodule Trenino.MCP.Tools.TrainToolsTest do
       {:ok, device} = Hardware.create_device(%{name: "Board"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 0, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 0, input_type: :analog})
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{

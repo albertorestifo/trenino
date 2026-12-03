@@ -15,14 +15,14 @@ defmodule Trenino.Hardware.InputTest do
     end
 
     test "valid analog changeset", %{device: device} do
-      attrs = %{input_type: :analog, pin: 0, sensitivity: 5}
+      attrs = %{input_type: :analog, pin: 0}
       changeset = Input.changeset(%Input{device_id: device.id}, attrs)
       assert changeset.valid?
     end
 
     test "an MT6701 input takes its report pin from the I2C address", %{device: device} do
       for {address, pin} <- [{0x06, 240}, {0x46, 241}] do
-        attrs = %{input_type: :analog, sensor: :mt6701, i2c_address: address, sensitivity: 5}
+        attrs = %{input_type: :analog, sensor: :mt6701, i2c_address: address}
         changeset = Input.changeset(%Input{device_id: device.id}, attrs)
         assert changeset.valid?
         assert Ecto.Changeset.get_field(changeset, :pin) == pin
@@ -30,7 +30,7 @@ defmodule Trenino.Hardware.InputTest do
     end
 
     test "an MT6701 input needs a supported address", %{device: device} do
-      attrs = %{input_type: :analog, sensor: :mt6701, sensitivity: 5}
+      attrs = %{input_type: :analog, sensor: :mt6701}
       refute Input.changeset(%Input{device_id: device.id}, attrs).valid?
 
       changeset =
@@ -48,7 +48,7 @@ defmodule Trenino.Hardware.InputTest do
     end
 
     test "an ADC input drops a stray I2C address and defaults to the ADC", %{device: device} do
-      attrs = %{input_type: :analog, pin: 14, sensitivity: 5, i2c_address: 0x06}
+      attrs = %{input_type: :analog, pin: 14, i2c_address: 0x06}
       changeset = Input.changeset(%Input{device_id: device.id}, attrs)
       assert changeset.valid?
       assert Ecto.Changeset.get_field(changeset, :sensor) == :adc
@@ -78,8 +78,7 @@ defmodule Trenino.Hardware.InputTest do
       {:ok, input} =
         Trenino.Hardware.create_input(device.id, %{
           input_type: :analog,
-          pin: 14,
-          sensitivity: 5
+          pin: 14
         })
 
       {:ok, _} =

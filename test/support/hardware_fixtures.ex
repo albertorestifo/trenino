@@ -15,7 +15,7 @@ defmodule Trenino.HardwareFixtures do
     input_attrs =
       attrs
       |> Map.drop([:device])
-      |> Enum.into(%{pin: 1, input_type: :analog, sensitivity: 5})
+      |> Enum.into(%{pin: 1, input_type: :analog})
 
     {:ok, input} = Hardware.create_input(device.id, input_attrs)
 

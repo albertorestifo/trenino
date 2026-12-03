@@ -58,7 +58,7 @@ defmodule Trenino.Train.SelectorControllerTest do
     {:ok, device} = Hardware.create_device(%{name: "Pro Micro"})
 
     {:ok, input} =
-      Hardware.create_input(device.id, %{pin: 3, input_type: :analog, sensitivity: 1})
+      Hardware.create_input(device.id, %{pin: 3, input_type: :analog})
 
     {:ok, _calibration} =
       Hardware.save_calibration(input.id, %{

@@ -12,10 +12,12 @@ defmodule Trenino.Serial.Protocol.Message do
     IdentityResponse,
     InputValue,
     ModuleError,
+    RawSample,
     RetryCalibration,
     SetGaugePosition,
     SetModuleBrightness,
     SetOutput,
+    SetRawStream,
     WriteSegments,
     ZeroGauge
   }
@@ -56,6 +58,8 @@ defmodule Trenino.Serial.Protocol.Message do
   # 0x10–0x11: reserved (stepper axis extension, firmware 3.1.0–3.2.1, removed in 3.3.0)
   def decode(<<0x12, rest::binary>>), do: SetGaugePosition.decode_body(rest)
   def decode(<<0x13, rest::binary>>), do: ZeroGauge.decode_body(rest)
+  def decode(<<0x14, rest::binary>>), do: SetRawStream.decode_body(rest)
+  def decode(<<0x15, rest::binary>>), do: RawSample.decode_body(rest)
   def decode(<<_unknown, _rest::binary>>), do: {:error, :unknown_message_type}
   def decode(<<>>), do: {:error, :insufficient_data}
   def decode(_), do: {:error, :invalid_input}

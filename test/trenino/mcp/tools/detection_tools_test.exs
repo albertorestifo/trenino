@@ -70,7 +70,7 @@ defmodule Trenino.MCP.Tools.DetectionToolsTest do
 
     test "filters by input_type when specified", %{device: device, button: button} do
       {:ok, analog} =
-        Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       task =
         Task.async(fn ->
@@ -145,7 +145,7 @@ defmodule Trenino.MCP.Tools.DetectionToolsTest do
 
     test "defaults to :any input type when input_type not specified", %{device: device} do
       {:ok, analog} =
-        Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       task =
         Task.async(fn ->

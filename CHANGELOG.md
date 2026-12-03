@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Automatic filtering of analog inputs (controller firmware 3.5.0). Calibration starts
+  with a hands-off noise check: the controller streams unfiltered readings for 2 seconds,
+  Trenino replays them through an exact copy of the controller's filter and picks the
+  lightest filtering that keeps the input still, plus a margin. The result is saved with
+  the input, sent with the configuration and shown in the new **Filtering** column ("Light
+  · noise ±1"). When the filtering changed, the configuration is applied right away.
+  Noisy inputs get a hint to check their wiring.
+- Calibration with firmware 3.5.0 takes each end from the last half second the lever
+  rested there, moved inward so the filtered value still reaches 0% and 100%.
+
+### Removed
+
+- The **Sensitivity** setting of analog inputs, from the add-input form, the inputs table
+  and the configuration sent to the controller. It had no practical effect. Every
+  configuration shows that it needs applying once after the update.
+
 ### Fixed
 
 - Connected controllers no longer all disconnect at once when listing serial ports is slow,

@@ -16,7 +16,7 @@ defmodule Trenino.Train.Calibration.NotchMappingSessionTest do
     {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
     {:ok, input} =
-      Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
     {:ok, _calibration} =
       Hardware.save_calibration(input.id, %{

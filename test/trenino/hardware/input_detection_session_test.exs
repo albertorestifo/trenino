@@ -97,7 +97,7 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
 
     test "does not detect analog inputs when filtering for buttons", %{device: device} do
       {:ok, analog} =
-        Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       broadcast_input(@test_port, analog.pin, 0)
       broadcast_input(@test_port, analog.pin, 1023)
@@ -111,7 +111,7 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, analog} =
-        Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       {:ok, pid} = InputDetectionSession.start(self(), input_type: :analog, timeout_ms: 5_000)
 
@@ -174,8 +174,7 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
         Hardware.create_input(device.id, %{
           input_type: :analog,
           sensor: :mt6701,
-          i2c_address: 0x06,
-          sensitivity: 5
+          i2c_address: 0x06
         })
 
       {:ok, pid} = InputDetectionSession.start(self(), input_type: :analog, timeout_ms: 5_000)
@@ -223,7 +222,7 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
         Hardware.create_input(device.id, %{pin: 5, input_type: :button, debounce: 50})
 
       {:ok, analog} =
-        Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       {:ok, pid} = InputDetectionSession.start(self(), input_type: :any, timeout_ms: 5_000)
 

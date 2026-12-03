@@ -95,18 +95,19 @@ defmodule Trenino.Serial.ProtocolTest do
         part_number: 0x02,
         input_type: :analog,
         pin: 0x0A,
-        sensitivity: 0x64
+        hysteresis: 3,
+        smoothing: 5
       }
 
       {:ok, encoded} = Configure.encode(configure)
 
-      # Type + config_id (LE) + total_parts + part_number + input_type + pin + sensitivity
-      assert encoded == <<0x02, 0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x64>>
+      # Type + config_id (LE) + total_parts + part_number + input_type + pin + hysteresis + smoothing
+      assert encoded == <<0x02, 0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x03, 0x05>>
     end
 
     test "decode_body decodes valid message body" do
       # Body without type byte
-      body = <<0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x64>>
+      body = <<0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x03, 0x05>>
       {:ok, decoded} = Configure.decode_body(body)
 
       assert decoded == %Configure{
@@ -115,7 +116,8 @@ defmodule Trenino.Serial.ProtocolTest do
                part_number: 0x02,
                input_type: :analog,
                pin: 0x0A,
-               sensitivity: 0x64
+               hysteresis: 3,
+               smoothing: 5
              }
     end
 
@@ -130,7 +132,8 @@ defmodule Trenino.Serial.ProtocolTest do
         part_number: 0x02,
         input_type: :analog,
         pin: 0x0A,
-        sensitivity: 0x64
+        hysteresis: 3,
+        smoothing: 5
       }
 
       {:ok, encoded} = Configure.encode(original)
@@ -486,7 +489,7 @@ defmodule Trenino.Serial.ProtocolTest do
     end
 
     test "decodes Configure" do
-      binary = <<0x02, 0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x64>>
+      binary = <<0x02, 0x78, 0x56, 0x34, 0x12, 0x05, 0x02, 0x00, 0x0A, 0x03, 0x05>>
       {:ok, decoded} = Message.decode(binary)
 
       assert decoded == %Configure{
@@ -495,7 +498,8 @@ defmodule Trenino.Serial.ProtocolTest do
                part_number: 0x02,
                input_type: :analog,
                pin: 0x0A,
-               sensitivity: 0x64
+               hysteresis: 3,
+               smoothing: 5
              }
     end
 
@@ -605,7 +609,8 @@ defmodule Trenino.Serial.ProtocolTest do
           part_number: 0x02,
           input_type: :analog,
           pin: 0x0A,
-          sensitivity: 0x64
+          hysteresis: 3,
+          smoothing: 5
         },
         %Configure{
           config_id: 0x12345678,

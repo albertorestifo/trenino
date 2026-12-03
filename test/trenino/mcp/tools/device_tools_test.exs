@@ -26,8 +26,7 @@ defmodule Trenino.MCP.Tools.DeviceToolsTest do
         Hardware.create_input(device.id, %{
           pin: 0,
           input_type: :analog,
-          name: "Throttle",
-          sensitivity: 5
+          name: "Throttle"
         })
 
       {:ok, _} =
@@ -72,7 +71,7 @@ defmodule Trenino.MCP.Tools.DeviceToolsTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 0, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 0, input_type: :analog})
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{

@@ -150,7 +150,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
             <th class="text-center">Pin</th>
             <th>Name</th>
             <th>Type</th>
-            <th>Sensitivity</th>
+            <th>Filtering</th>
             <th>Value</th>
             <th class="w-px text-right"><span class="sr-only">Actions</span></th>
           </tr>
@@ -182,20 +182,8 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
                 {Input.angle_sensor(input).name}
               </span>
             </td>
-            <td>
-              <input
-                :if={input.input_type == :analog}
-                id={"input-sensitivity-#{input.id}"}
-                type="number"
-                min="1"
-                max="10"
-                step="1"
-                value={input.sensitivity}
-                aria-label={"Sensitivity (1-10) for input #{input_place(input)}"}
-                phx-blur="update_input_sensitivity"
-                phx-value-id={input.id}
-                class="input input-ghost input-xs w-16 font-mono"
-              />
+            <td class="whitespace-nowrap">
+              <.input_filtering :if={input.input_type == :analog} input={input} />
               <span :if={input.input_type != :analog} class="text-muted" aria-hidden="true">—</span>
             </td>
             <td class="min-w-24">
@@ -238,6 +226,27 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
         </tbody>
       </table>
     </div>
+    """
+  end
+
+  attr :input, Input, required: true
+
+  # Read-only: calibration measures the noise and chooses the filter (firmware 3.5.0).
+  defp input_filtering(assigns) do
+    assigns = assign(assigns, :filtering, Input.filtering_summary(assigns.input))
+
+    ~H"""
+    <span
+      :if={@filtering.measured}
+      id={"input-filtering-#{@input.id}"}
+      class="text-xs tabular-nums"
+      title={@filtering.level && "Filter level #{@filtering.level} of 10"}
+    >
+      {@filtering.label}<span :if={@filtering.noise} class="text-muted"> · noise ±{@filtering.noise}</span>
+    </span>
+    <span :if={!@filtering.measured} id={"input-filtering-#{@input.id}"} class="text-xs text-muted">
+      Default · calibrate to measure
+    </span>
     """
   end
 

@@ -38,7 +38,6 @@ defmodule TreninoWeb.LeverSetupWizardTest do
         Hardware.create_input(device.id, %{
           pin: 0,
           input_type: :analog,
-          sensitivity: 10,
           calibration: %{min: 0, max: 1023}
         })
 
@@ -487,7 +486,6 @@ defmodule TreninoWeb.LeverSetupWizardTest do
         Hardware.create_input(device.id, %{
           pin: 0,
           input_type: :analog,
-          sensitivity: 10,
           calibration: %{min: 0, max: 1023}
         })
 
@@ -495,7 +493,6 @@ defmodule TreninoWeb.LeverSetupWizardTest do
         Hardware.create_input(device.id, %{
           pin: 1,
           input_type: :analog,
-          sensitivity: 10,
           calibration: %{min: 0, max: 1023}
         })
 
@@ -631,7 +628,7 @@ defmodule TreninoWeb.LeverSetupWizardTest do
       {:ok, device} = Hardware.create_device(%{name: "Direction Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, _calibration} =
         Hardware.save_calibration(input.id, %{

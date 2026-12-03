@@ -10,7 +10,7 @@ defmodule TreninoWeb.CalibrationWizardTest do
     {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
     {:ok, input} =
-      Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
     %{device: device, input: input}
   end

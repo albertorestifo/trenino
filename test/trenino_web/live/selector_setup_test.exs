@@ -25,7 +25,6 @@ defmodule TreninoWeb.SelectorSetupTest do
       Hardware.create_input(device.id, %{
         pin: 3,
         input_type: :analog,
-        sensitivity: 5,
         name: "Lights knob"
       })
 
@@ -40,7 +39,6 @@ defmodule TreninoWeb.SelectorSetupTest do
       Hardware.create_input(device.id, %{
         pin: 4,
         input_type: :analog,
-        sensitivity: 5,
         name: "Raw pot"
       })
 

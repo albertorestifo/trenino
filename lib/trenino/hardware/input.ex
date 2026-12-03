@@ -4,12 +4,18 @@ defmodule Trenino.Hardware.Input do
 
   ## Input Types
 
-  - `:analog` - Analog input (e.g., potentiometer, lever). Requires sensitivity.
+  - `:analog` - Analog input (e.g., potentiometer, lever).
     Read by the Arduino ADC (`sensor: :adc`, 0-1023) or by a magnetic angle sensor over
     I2C (see `Trenino.Hardware.AngleSensor`; `sensor: :mt6701` is 0-16383, firmware
     3.4.0). An angle-sensor input has an `i2c_address` and its `pin` is the report pin the
     device uses for it (`AngleSensor.report_pin/2`), not a physical pin.
   - `:button` - Button input. Can be physical (pin 0-127) or virtual (pin 128-255).
+
+  ## Filtering
+
+  Firmware 3.5.0 filters analog inputs. `filter_hysteresis` and `filter_smoothing` are
+  chosen by calibration from the measured noise (see `Trenino.Hardware.AnalogFilter`);
+  `nil` means not measured, and the defaults apply (`filter_params/1`).
 
   ## Virtual Buttons
 
@@ -26,6 +32,7 @@ defmodule Trenino.Hardware.Input do
   use Ecto.Schema
   import Ecto.Changeset
 
+  alias Trenino.Hardware.AnalogFilter
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Device
   alias Trenino.Hardware.Input.Calibration
@@ -38,7 +45,8 @@ defmodule Trenino.Hardware.Input do
           input_type: :analog | :button,
           sensor: :adc | :mt6701,
           i2c_address: integer() | nil,
-          sensitivity: integer() | nil,
+          filter_hysteresis: AnalogFilter.hysteresis() | nil,
+          filter_smoothing: AnalogFilter.smoothing() | nil,
           debounce: integer() | nil,
           name: String.t() | nil,
           device_id: integer() | nil,
@@ -56,7 +64,8 @@ defmodule Trenino.Hardware.Input do
     field :input_type, Ecto.Enum, values: [:analog, :button]
     field :sensor, Ecto.Enum, values: [:adc, :mt6701], default: :adc
     field :i2c_address, :integer
-    field :sensitivity, :integer
+    field :filter_hysteresis, :integer
+    field :filter_smoothing, :integer
     field :debounce, :integer
     field :name, :string
 
@@ -77,7 +86,8 @@ defmodule Trenino.Hardware.Input do
       :input_type,
       :sensor,
       :i2c_address,
-      :sensitivity,
+      :filter_hysteresis,
+      :filter_smoothing,
       :debounce,
       :name,
       :device_id,
@@ -108,8 +118,14 @@ defmodule Trenino.Hardware.Input do
     case get_field(changeset, :input_type) do
       :analog ->
         changeset
-        |> validate_required([:sensitivity])
-        |> validate_number(:sensitivity, greater_than: 0, less_than_or_equal_to: 10)
+        |> validate_number(:filter_hysteresis,
+          greater_than_or_equal_to: 1,
+          less_than_or_equal_to: 64
+        )
+        |> validate_number(:filter_smoothing,
+          greater_than_or_equal_to: 0,
+          less_than_or_equal_to: 6
+        )
 
       :button ->
         changeset
@@ -120,6 +136,45 @@ defmodule Trenino.Hardware.Input do
         changeset
     end
   end
+
+  @doc """
+  The filter values sent to the controller for an analog input: the calibrated
+  `{hysteresis, smoothing}`, or the defaults when the input was never measured.
+  """
+  @spec filter_params(t()) :: AnalogFilter.params()
+  def filter_params(%__MODULE__{filter_hysteresis: hysteresis, filter_smoothing: smoothing}),
+    do: AnalogFilter.effective(hysteresis, smoothing)
+
+  @doc "True when calibration has measured the input's noise and chosen its filter."
+  @spec filter_measured?(t()) :: boolean()
+  def filter_measured?(%__MODULE__{filter_hysteresis: h, filter_smoothing: s}),
+    do: is_integer(h) and is_integer(s)
+
+  @doc """
+  How the input's filtering reads in the UI: the label of its level ("Light", "Medium",
+  "Heavy") and the noise its calibration measured, or "Default" when not measured.
+  Uses the calibration when it is loaded.
+  """
+  @spec filtering_summary(t()) :: AnalogFilter.Summary.t()
+  def filtering_summary(%__MODULE__{} = input) do
+    if filter_measured?(input) do
+      level = AnalogFilter.level_for(input.filter_hysteresis, input.filter_smoothing)
+
+      %AnalogFilter.Summary{
+        measured: true,
+        level: level,
+        label: if(level, do: AnalogFilter.label(level), else: "Custom"),
+        noise: measured_noise(input.calibration)
+      }
+    else
+      %AnalogFilter.Summary{}
+    end
+  end
+
+  defp measured_noise(%Calibration{noise_peak_to_peak: p2p}) when is_integer(p2p),
+    do: AnalogFilter.noise_amplitude(p2p)
+
+  defp measured_noise(_calibration), do: nil
 
   @doc "The angle sensor spec for an input, or `nil` for an ADC input."
   @spec angle_sensor(t()) :: AngleSensor.t() | nil

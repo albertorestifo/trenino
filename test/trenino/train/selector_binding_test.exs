@@ -273,8 +273,7 @@ defmodule Trenino.Train.SelectorBindingTest do
       {:ok, input} =
         Trenino.Hardware.create_input(device_fixture().id, %{
           pin: 9,
-          input_type: :analog,
-          sensitivity: 5
+          input_type: :analog
         })
 
       assert {:error, changeset} =

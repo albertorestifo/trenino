@@ -87,8 +87,7 @@ defmodule TreninoWeb.AngleSensorSetupTest do
       Hardware.create_input(device.id, %{
         input_type: :analog,
         sensor: :mt6701,
-        i2c_address: 0x46,
-        sensitivity: 5
+        i2c_address: 0x46
       })
 
     {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
@@ -109,8 +108,7 @@ defmodule TreninoWeb.AngleSensorSetupTest do
       Hardware.create_input(device.id, %{
         input_type: :analog,
         sensor: :mt6701,
-        i2c_address: 0x06,
-        sensitivity: 5
+        i2c_address: 0x06
       })
 
     {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
@@ -128,8 +126,7 @@ defmodule TreninoWeb.AngleSensorSetupTest do
       Hardware.create_input(device.id, %{
         input_type: :analog,
         sensor: :mt6701,
-        i2c_address: 0x06,
-        sensitivity: 5
+        i2c_address: 0x06
       })
 
     {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")

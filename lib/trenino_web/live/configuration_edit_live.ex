@@ -19,6 +19,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Calibration.Session
   alias Trenino.Hardware.{ConfigId, Device, HT16K33, Input, Matrix, Output}
+  alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias TreninoWeb.ConfigurationEditLive.SensorHealth
   alias TreninoWeb.MatrixTestWizard
@@ -118,7 +119,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
      |> assign(:new_mode, true)
      |> assign(:active_port, nil)
      |> assign(:modal_open, false)
-     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5})))
+     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog})))
      |> assign(:matrix_modal_open, false)
      |> assign(:matrix_row_pins_input, "")
      |> assign(:matrix_col_pins_input, "")
@@ -167,7 +168,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:modal_open, false)
          |> assign(
            :form,
-           to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5}))
+           to_form(Input.changeset(%Input{}, %{input_type: :analog}))
          )
          |> assign(:matrix_modal_open, false)
          |> assign(:matrix_row_pins_input, "")
@@ -315,7 +316,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
     {:noreply,
      socket
      |> assign(:modal_open, false)
-     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5})))
+     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog})))
      |> assign(:matrix_row_pins_input, "")
      |> assign(:matrix_col_pins_input, "")
      |> assign(:matrix_errors, %{})}
@@ -575,38 +576,14 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   @impl true
   def handle_event("apply_to_device", %{"port" => port}, socket) do
-    socket =
-      socket
-      |> assign(:applying, true)
-      |> assign(:show_apply_modal, false)
+    socket = assign(socket, :show_apply_modal, false)
 
-    case Hardware.apply_configuration(port, socket.assigns.device.id) do
-      {:ok, _config_id} ->
+    case start_apply(socket, port) do
+      {:ok, socket} ->
         {:noreply, socket}
 
-      {:error, :no_inputs} ->
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(:error, configuration_failure_message(:no_inputs))}
-
-      {:error, reason}
-      when reason in [:busy, :firmware_update_required, :gauge_pin_conflict, :too_many_modules] ->
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(:error, configuration_failure_message(reason))}
-
-      {:error, reason} ->
-        Logger.error("Failed to apply configuration to #{port}: #{inspect(reason)}")
-
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(
-           :error,
-           "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
-         )}
+      {:error, reason, socket} ->
+        {:noreply, put_flash(socket, :error, apply_start_failure_message(port, reason))}
     end
   end
 
@@ -722,22 +699,6 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   @impl true
-  def handle_event("update_input_sensitivity", %{"id" => id, "value" => value}, socket) do
-    input = Enum.find(socket.assigns.inputs, &(&1.id == String.to_integer(id)))
-
-    cond do
-      is_nil(input) ->
-        {:noreply, socket}
-
-      to_string(input.sensitivity) == String.trim(value) ->
-        {:noreply, socket}
-
-      true ->
-        save_input_sensitivity(socket, input, value)
-    end
-  end
-
-  @impl true
   def handle_event("update_output_name", %{"id" => id, "value" => name}, socket) do
     output = Enum.find(socket.assigns.outputs, &(&1.id == String.to_integer(id)))
 
@@ -780,24 +741,6 @@ defmodule TreninoWeb.ConfigurationEditLive do
       end
     else
       {:noreply, socket}
-    end
-  end
-
-  defp save_input_sensitivity(socket, %Input{} = input, value) do
-    case Hardware.update_input(input, %{sensitivity: String.trim(value)}) do
-      {:ok, _updated} ->
-        {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
-
-        {:noreply,
-         socket
-         |> assign(:inputs, inputs)
-         |> put_flash(
-           :info,
-           "Sensitivity saved. Apply the configuration to send it to the controller."
-         )}
-
-      {:error, _changeset} ->
-        {:noreply, put_flash(socket, :error, "Sensitivity must be a whole number from 1 to 10.")}
     end
   end
 
@@ -851,7 +794,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:modal_open, false)
          |> assign(
            :form,
-           to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5}))
+           to_form(Input.changeset(%Input{}, %{input_type: :analog}))
          )}
 
       {:error, changeset} ->
@@ -948,6 +891,83 @@ defmodule TreninoWeb.ConfigurationEditLive do
       else: errors
   end
 
+  # Sends the saved configuration; completion arrives as :configuration_applied or
+  # :configuration_failed.
+  defp start_apply(socket, port) do
+    socket = assign(socket, :applying, true)
+
+    case Hardware.apply_configuration(port, socket.assigns.device.id) do
+      {:ok, _config_id} -> {:ok, socket}
+      {:error, reason} -> {:error, reason, assign(socket, :applying, false)}
+    end
+  end
+
+  defp apply_start_failure_message(_port, reason)
+       when reason in [
+              :no_inputs,
+              :busy,
+              :firmware_update_required,
+              :gauge_pin_conflict,
+              :too_many_modules
+            ],
+       do: configuration_failure_message(reason)
+
+  defp apply_start_failure_message(port, reason) do
+    Logger.error("Failed to apply configuration to #{port}: #{inspect(reason)}")
+
+    "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
+  end
+
+  # A calibration that chose new filter values sends them to the controller right away,
+  # when it runs firmware that uses them. If that can't start, the page shows the usual
+  # "apply needed" state.
+  defp after_calibration(socket, %Input{} = before, %Input{} = after_input) do
+    port = socket.assigns.active_port
+
+    if Input.filter_params(before) != Input.filter_params(after_input) and port != nil and
+         not socket.assigns.applying and Hardware.analog_filter_port?(port) do
+      case start_apply(socket, port) do
+        {:ok, socket} ->
+          put_flash(
+            socket,
+            :info,
+            "Calibration saved. Sending the new filtering to the controller."
+          )
+
+        {:error, reason, socket} ->
+          Logger.info("Automatic apply after calibration did not start: #{inspect(reason)}")
+
+          put_flash(
+            socket,
+            :info,
+            "Calibration saved. Apply the configuration to send the new filtering to the controller."
+          )
+      end
+    else
+      put_flash(socket, :info, "Calibration saved")
+    end
+  end
+
+  defp after_calibration(socket, _before, _after_input),
+    do: put_flash(socket, :info, "Calibration saved")
+
+  # A noise check chose the filtering: the wizard stays open on its result step until
+  # Done. Without one (older firmware) it closes, as it always has.
+  defp show_calibration_result(
+         %{assigns: %{calibrating_input: %Input{}}} = socket,
+         %Calibration{filter_level: level} = calibration
+       )
+       when is_integer(level) do
+    state =
+      (socket.assigns.calibration_session_state || %{})
+      |> Map.merge(%{current_step: :complete, result: {:ok, calibration}, can_advance: false})
+
+    assign(socket, :calibration_session_state, state)
+  end
+
+  defp show_calibration_result(socket, _calibration),
+    do: assign(socket, :calibrating_input, nil)
+
   defp calibration_failure_message(:range_too_small),
     do:
       "The lever moved less than 5°. Check that the magnet turns with the shaft, then calibrate again."
@@ -1013,14 +1033,18 @@ defmodule TreninoWeb.ConfigurationEditLive do
   # PubSub Event Handlers
 
   @impl true
-  def handle_info({:calibration_result, {:ok, _calibration}}, socket) do
+  def handle_info({:calibration_result, {:ok, calibration}}, socket) do
     {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
+    before = socket.assigns.calibrating_input
 
-    {:noreply,
-     socket
-     |> assign(:inputs, inputs)
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:info, "Calibration saved")}
+    socket =
+      socket
+      |> assign(:inputs, inputs)
+      |> show_calibration_result(calibration)
+
+    after_input = before && Enum.find(inputs, &(&1.id == before.id))
+
+    {:noreply, after_calibration(socket, before, after_input)}
   end
 
   @impl true

@@ -31,7 +31,9 @@ Trenino is built with Elixir and Phoenix LiveView, providing real-time hardware-
 Manages physical device connections, input calibration, and I2C peripherals.
 
 - **Device** - Configuration schema with unique `config_id`
-- **Input** - Pin definitions (analog/digital) with sensitivity
+- **Input** - Pin definitions (analog/digital) with calibrated filter values
+- **AnalogFilter** - Bit-exact copy of the firmware 3.5.0 analog filter; replays a still
+  capture to choose the filter level during calibration
 - **I2cModule** - Schema for I2C-attached display modules (HT16K33 chip) with polymorphic params
 - **HT16K33** - Segment encoder and display driver for HT16K33 LED displays
 - **ConfigurationManager** - GenServer broadcasting input value changes
@@ -178,7 +180,8 @@ devices                    trains
 ├── inputs[]               ├── elements[]
 │   ├── pin                │   ├── name
 │   ├── type               │   ├── type
-│   ├── sensitivity        │   └── lever_config
+│   ├── filter_hysteresis  │   └── lever_config
+│   ├── filter_smoothing   │       │
 │   └── calibration        │       ├── endpoints
 │       ├── min_value      │       ├── notches[]
 │       └── max_value      │       │   ├── value
@@ -231,6 +234,13 @@ Binary protocol with message types:
 | 0x0D | WriteSegments | App → Device | Write segment bytes to an I2C display |
 | 0x0E | SetModuleBrightness | App → Device | Set I2C display brightness (0–15) |
 | 0x0F | ModuleError | Device → App | I2C module error report |
+| 0x12 | SetGaugePosition | App → Device | Move an X27 gauge (firmware 3.3.0) |
+| 0x13 | ZeroGauge | App → Device | Re-zero an X27 gauge (firmware 3.3.0) |
+| 0x14 | SetRawStream | App → Device | Turn an analog input's raw sample stream on or off (firmware 3.5.0) |
+| 0x15 | RawSample | Device → App | One unfiltered 4 ms tick value while the raw stream is on |
+
+With firmware 3.5.0 the Configure payload of an analog input carries its filter
+`hysteresis` and `smoothing`; older firmware gets the legacy payload.
 
 ### Simulator API (Trenino ↔ Train Sim World)
 
@@ -269,4 +279,5 @@ Supports 43 tools (62 with the beta features on) for AI-powered train configurat
 | `simulator:connection` | Status changes | API connection health |
 | `serial:messages:{port}` | Input values | Per-port message stream |
 | `hardware:input_values:{port}` | Input value updates | Per-port hardware input stream (used by InputDetectionSession) |
+| `hardware:raw_samples:{port}` | `{:raw_sample, port, pin, value}` | Raw analog ticks (about 250/s per input) for the calibration noise check; never sent as input value updates |
 | `mcp:detection` | Detection requests/completions | Coordinates MCP detection tools with the UI modal overlay |

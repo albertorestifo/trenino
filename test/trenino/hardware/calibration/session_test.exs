@@ -15,8 +15,7 @@ defmodule Trenino.Hardware.Calibration.SessionTest do
       Hardware.create_input(device.id, %{
         input_type: :analog,
         sensor: :mt6701,
-        i2c_address: 0x06,
-        sensitivity: 5
+        i2c_address: 0x06
       })
 
     {:ok, pid} = Hardware.start_calibration_session(input, @port)
