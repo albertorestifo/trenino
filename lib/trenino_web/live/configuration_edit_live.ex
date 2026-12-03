@@ -260,7 +260,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   # Matrix buttons are not in the inputs list; they use virtual pins from 128.
   defp matrix_button_count(matrices),
-    do: Enum.sum_by(matrices, &(Matrix.num_rows(&1) * Matrix.num_cols(&1)))
+    do: matrices |> Enum.map(&(Matrix.num_rows(&1) * Matrix.num_cols(&1))) |> Enum.sum()
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do
