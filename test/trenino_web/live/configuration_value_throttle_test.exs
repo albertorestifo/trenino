@@ -43,7 +43,13 @@ defmodule TreninoWeb.ConfigurationValueThrottleTest do
     }
   end
 
-  defp value_cell(view, input), do: view |> element("#input-value-#{input.id}") |> render()
+  # The text of the value cell, without its markup.
+  defp value_cell(view, input) do
+    view
+    |> element("#input-value-#{input.id}")
+    |> render()
+    |> String.replace(~r/<[^>]*>/, " ")
+  end
 
   test "a flood of values is shown at the page's pace and marked as throttled",
        %{view: view, lever: lever} do
@@ -90,6 +96,25 @@ defmodule TreninoWeb.ConfigurationValueThrottleTest do
     send(view.pid, :flush_input_values)
     assert value_cell(view, lever) =~ "20"
     refute has_element?(view, "#input-throttled-#{lever.id}")
+  end
+
+  test "a pin the page does not list is throttled too", %{view: view} do
+    # A deleted input keeps sending until the next Apply.
+    for value <- 1..50, do: send(view.pid, {:input_value_updated, @port, 9, value})
+    render(view)
+    assert :sys.get_state(view.pid).socket.assigns.input_values[9] == 1
+
+    send(view.pid, :flush_input_values)
+    render(view)
+    assert :sys.get_state(view.pid).socket.assigns.input_values[9] == 50
+  end
+
+  test "applying again drops values held from before", %{view: view, device: device, lever: lever} do
+    send(view.pid, {:input_value_updated, @port, lever.pin, 111})
+    send(view.pid, {:input_value_updated, @port, lever.pin, 222})
+    send(view.pid, {:configuration_applied, @port, device, device.config_id})
+    send(view.pid, :flush_input_values)
+    refute value_cell(view, lever) =~ "222"
   end
 
   test "values from another controller are ignored", %{view: view, lever: lever} do

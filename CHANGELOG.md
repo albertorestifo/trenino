@@ -28,7 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The configuration page no longer locks up when an input sends values faster than a
   browser can draw them. It shows at most 10 updates a second per input, and an input is
-  marked "Throttled" while that happens. Buttons still show every press at once. The
+  marked "Throttled" while that happens. Buttons are not limited and show every press at once. The
   notch mapping and selector wizards on the train page limit their live readings the
   same way.
 - Applying a configuration several times, or replugging a controller, no longer makes

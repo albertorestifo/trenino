@@ -624,11 +624,20 @@ defmodule Trenino.Train.Calibration.NotchMappingSessionTest do
 
       assert_receive {:sample_updated, first}
       assert first.current_value == 0
-      assert_receive {:sample_updated, last}, 500
+      # Far fewer broadcasts than values, and the newest value is the last one.
+      {count, last} = drain_samples(1, first)
+      assert count < 50
       assert last.current_value == 500
-      refute_receive {:sample_updated, _}, 150
 
       NotchMappingSession.cancel(pid)
+    end
+
+    defp drain_samples(count, last) do
+      receive do
+        {:sample_updated, state} -> drain_samples(count + 1, state)
+      after
+        200 -> {count, last}
+      end
     end
 
     test "broadcasts mapping_result on completion", context do

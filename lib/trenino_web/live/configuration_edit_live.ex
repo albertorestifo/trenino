@@ -147,13 +147,14 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp mount_existing(socket, config_id) do
     case Hardware.get_device_by_config_id(config_id) do
       {:ok, device} ->
-        socket = maybe_subscribe_on_connect(socket, config_id)
+        maybe_subscribe_on_connect(socket)
 
         {:ok, inputs} = Hardware.list_inputs(device.id)
         {:ok, matrices} = Hardware.list_matrices(device.id)
         {:ok, outputs} = Hardware.list_outputs(device.id)
         i2c_modules = Hardware.list_i2c_modules(device.id)
         active_port = find_active_port(config_id)
+        socket = if connected?(socket), do: watch_port(socket, active_port), else: socket
         input_values = if active_port, do: Hardware.get_input_values(active_port), else: %{}
         changeset = Device.changeset(device, %{})
 
@@ -215,15 +216,12 @@ defmodule TreninoWeb.ConfigurationEditLive do
     end)
   end
 
-  defp maybe_subscribe_on_connect(socket, config_id) do
+  defp maybe_subscribe_on_connect(socket) do
     if connected?(socket) do
       Hardware.subscribe_configuration()
       # Gauges saved elsewhere (MCP, another tab) show up here too.
       Phoenix.PubSub.subscribe(Trenino.PubSub, "train:gauges:configuration")
       Process.send_after(self(), :check_sensors, @sensor_check_ms)
-      watch_port(socket, find_active_port(config_id))
-    else
-      socket
     end
   end
 
@@ -250,8 +248,12 @@ defmodule TreninoWeb.ConfigurationEditLive do
     |> assign(:throttled_pins, MapSet.new())
   end
 
-  defp analog_pin?(socket, pin),
-    do: Enum.any?(socket.assigns.inputs, &(&1.pin == pin and &1.input_type == :analog))
+  # Buttons and matrix buttons (virtual pins from 128) change rarely. Any other pin is
+  # throttled, also one the page no longer lists but the controller still sends.
+  defp button_pin?(_socket, pin) when pin >= 128, do: true
+
+  defp button_pin?(socket, pin),
+    do: Enum.any?(socket.assigns.inputs, &(&1.pin == pin and &1.input_type != :analog))
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do
@@ -1175,11 +1177,10 @@ defmodule TreninoWeb.ConfigurationEditLive do
       when id == socket.assigns.device.id do
     refresh_gauges(socket, :applied)
 
-    socket =
-      if port == socket.assigns.active_port, do: socket, else: reset_value_throttle(socket)
-
+    # Values held from before the apply belong to the old pin layout.
     {:noreply,
      socket
+     |> reset_value_throttle()
      |> watch_port(port)
      |> assign(:device, device)
      |> assign(:new_mode, false)
@@ -1209,11 +1210,11 @@ defmodule TreninoWeb.ConfigurationEditLive do
         socket
       end
 
-    # Only analog inputs can flood the page. A button shows every press and release.
-    if analog_pin?(socket, pin) do
-      throttle_input_value(socket, pin, value)
-    else
+    # A button shows every press and release; everything else can flood the page.
+    if button_pin?(socket, pin) do
       {:noreply, show_input_values(socket, %{pin => value})}
+    else
+      throttle_input_value(socket, pin, value)
     end
   end
 
@@ -1265,7 +1266,6 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
         if active_port do
           socket
-          |> watch_port(active_port)
           |> assign(:active_port, active_port)
           |> assign_sensor_health()
         else
@@ -1277,7 +1277,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
         socket
       end
 
-    {:noreply, socket}
+    {:noreply, watch_port(socket, active_port)}
   end
 
   @impl true

@@ -193,6 +193,18 @@ defmodule TreninoWeb.SelectorSetupTest do
       assert read(view, ctx, 340) =~ "in a dead zone"
     end
 
+    test "readings that follow quickly wait for the next update, newest winning",
+         %{view: view} = ctx do
+      for raw <- [500, 400, 340] do
+        send(view.pid, {:input_value_updated, ctx.port, ctx.input.pin, raw})
+      end
+
+      assert settle(view) =~ "in Position 2"
+
+      send(view.pid, :flush_selector_reading)
+      assert settle(view) =~ "in a dead zone"
+    end
+
     test "uses the cached reading when the input is picked", ctx do
       port = ctx.port
       pin = ctx.input.pin
