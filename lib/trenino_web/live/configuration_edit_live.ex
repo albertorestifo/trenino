@@ -248,12 +248,15 @@ defmodule TreninoWeb.ConfigurationEditLive do
     |> assign(:throttled_pins, MapSet.new())
   end
 
-  # Buttons and matrix buttons (virtual pins from 128) change rarely. Any other pin is
-  # throttled, also one the page no longer lists but the controller still sends.
-  defp button_pin?(_socket, pin) when pin >= 128, do: true
-
-  defp button_pin?(socket, pin),
-    do: Enum.any?(socket.assigns.inputs, &(&1.pin == pin and &1.input_type != :analog))
+  # Buttons and matrix buttons change rarely. Anything else is throttled: analog inputs
+  # (angle sensors too, whose virtual pins start at 240) and a pin the page no longer
+  # lists but the controller still sends.
+  defp button_pin?(socket, pin) do
+    case Enum.find(socket.assigns.inputs, &(&1.pin == pin)) do
+      %Input{input_type: type} -> type != :analog
+      nil -> pin >= 128 and pin < 240
+    end
+  end
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do

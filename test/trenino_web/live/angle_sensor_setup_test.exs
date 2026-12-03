@@ -123,6 +123,29 @@ defmodule TreninoWeb.AngleSensorSetupTest do
     assert has_element?(view, "#input-not-responding-#{input.id}", "Not responding")
   end
 
+  test "a flood of angle readings is throttled like any analog input", %{
+    conn: conn,
+    device: device
+  } do
+    {:ok, input} =
+      Hardware.create_input(device.id, %{
+        input_type: :analog,
+        sensor: :mt6701,
+        i2c_address: 0x06
+      })
+
+    {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
+    send(view.pid, {:devices_updated, [connected(device.config_id)]})
+
+    for value <- [4096, 5000, 6000, 8192],
+        do: send(view.pid, {:input_value_updated, @port, input.pin, value})
+
+    assert has_element?(view, "#inputs td", "90.00°")
+    send(view.pid, :flush_input_values)
+    assert has_element?(view, "#inputs td", "180.00°")
+    assert has_element?(view, "#input-throttled-#{input.id}", "Throttled")
+  end
+
   test "a module error from another controller is ignored", %{conn: conn, device: device} do
     {:ok, input} =
       Hardware.create_input(device.id, %{
