@@ -376,11 +376,14 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
     </span>
     <span :if={@active && is_nil(@raw_value)} class="text-muted">&mdash;</span>
     <span :if={@active && !is_nil(@raw_value)} class="font-mono tabular-nums">
-      <span class="text-muted text-xs" title={"Raw #{@raw_value}"}>
-        {AngleSensor.format_degrees(@angle_sensor, @raw_value)}
+      <%!-- Kept on one line: a wrap would change the row's height as the knob turns. --%>
+      <span class="whitespace-nowrap">
+        <span class="text-muted text-xs" title={"Raw #{@raw_value}"}>
+          {AngleSensor.format_degrees(@angle_sensor, @raw_value)}
+        </span>
+        <span :if={@percent} class="text-muted text-xs">/</span>
+        <span :if={@percent}>{@percent}%</span>
       </span>
-      <span :if={@percent} class="text-muted text-xs">/</span>
-      <span :if={@percent}>{@percent}%</span>
       <span :if={is_nil(@calibration)} class="text-muted text-xs ml-1">
         (uncalibrated)
       </span>

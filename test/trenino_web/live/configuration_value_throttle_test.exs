@@ -117,6 +117,33 @@ defmodule TreninoWeb.ConfigurationValueThrottleTest do
     refute value_cell(view, lever) =~ "222"
   end
 
+  test "matrix buttons are shown at once, other virtual pins are throttled", %{conn: conn} do
+    {:ok, device} = Hardware.create_device(%{name: "Panel"})
+
+    {:ok, _matrix} =
+      Hardware.create_matrix(device.id, %{name: "Keys", row_pins: [2, 3], col_pins: [4, 5]})
+
+    {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
+    send(view.pid, {:devices_updated, [connected(device)]})
+
+    values = fn pin -> :sys.get_state(view.pid).socket.assigns.input_values[pin] end
+
+    # Pins 128..131 are the matrix; 140 is nothing this page knows.
+    for pin <- [131, 140],
+        value <- [1, 0, 1],
+        do: send(view.pid, {:input_value_updated, @port, pin, value})
+
+    render(view)
+    assert values.(131) == 1
+    assert values.(140) in [nil, 1]
+
+    send(view.pid, {:input_value_updated, @port, 131, 0})
+    send(view.pid, {:input_value_updated, @port, 140, 0})
+    render(view)
+    assert values.(131) == 0
+    refute values.(140) == 0
+  end
+
   test "values from another controller are ignored", %{view: view, lever: lever} do
     send(view.pid, {:input_value_updated, "/dev/other", lever.pin, 777})
     refute value_cell(view, lever) =~ "777"

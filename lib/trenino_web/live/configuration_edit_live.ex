@@ -249,14 +249,18 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   # Buttons and matrix buttons change rarely. Anything else is throttled: analog inputs
-  # (angle sensors too, whose virtual pins start at 240) and a pin the page no longer
+  # (angle sensors too, which report on virtual pins) and a pin the page no longer
   # lists but the controller still sends.
   defp button_pin?(socket, pin) do
     case Enum.find(socket.assigns.inputs, &(&1.pin == pin)) do
       %Input{input_type: type} -> type != :analog
-      nil -> pin >= 128 and pin < 240
+      nil -> pin >= 128 and pin - 128 < matrix_button_count(socket.assigns.matrices)
     end
   end
+
+  # Matrix buttons are not in the inputs list; they use virtual pins from 128.
+  defp matrix_button_count(matrices),
+    do: Enum.sum_by(matrices, &(Matrix.num_rows(&1) * Matrix.num_cols(&1)))
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do
