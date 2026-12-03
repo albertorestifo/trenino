@@ -86,17 +86,6 @@ defmodule TreninoWeb.ConfigurationEditLive.Modals do
               />
             </div>
 
-            <div :if={@form[:input_type].value in [:analog, "analog"]}>
-              <.input
-                label="Sensitivity (1-10)"
-                field={@form[:sensitivity]}
-                type="number"
-                min="1"
-                max="10"
-                class="input input-bordered w-full"
-              />
-            </div>
-
             <div :if={@form[:input_type].value in [:button, "button"]}>
               <.input
                 label="Debounce (0-255 ms)"

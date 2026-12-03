@@ -258,8 +258,7 @@ defmodule Trenino.MCP.Tools.LeverToolsTest do
       {:ok, input} =
         Trenino.Hardware.create_input(device_fixture().id, %{
           pin: 7,
-          input_type: :analog,
-          sensitivity: 5
+          input_type: :analog
         })
 
       assert {:error, "That input is not calibrated" <> _} =

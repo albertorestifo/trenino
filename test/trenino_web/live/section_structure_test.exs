@@ -20,7 +20,7 @@ defmodule TreninoWeb.SectionStructureTest do
     {:ok, device} = Hardware.create_device(%{name: "Desk panel"})
 
     {:ok, _input} =
-      Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
     {:ok, _matrix} =
       Hardware.create_matrix(device.id, %{name: "Panel keys", row_pins: [2, 3], col_pins: [4]})

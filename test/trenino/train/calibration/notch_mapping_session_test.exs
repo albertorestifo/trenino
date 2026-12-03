@@ -16,7 +16,7 @@ defmodule Trenino.Train.Calibration.NotchMappingSessionTest do
     {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
     {:ok, input} =
-      Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
     {:ok, _calibration} =
       Hardware.save_calibration(input.id, %{
@@ -610,6 +610,34 @@ defmodule Trenino.Train.Calibration.NotchMappingSessionTest do
       assert state.current_value == 400
 
       NotchMappingSession.cancel(pid)
+    end
+
+    test "a flood of input values is broadcast at a limited rate, newest last", context do
+      NotchMappingSession.subscribe(context.lever_config.id)
+      pid = start_session(context)
+      assert_receive {:session_started, _}
+
+      NotchMappingSession.start_mapping(pid)
+      assert_receive {:step_changed, _}
+
+      for raw <- 100..600, do: send(pid, {:input_value_updated, "/dev/test", 5, raw})
+
+      assert_receive {:sample_updated, first}
+      assert first.current_value == 0
+      # Far fewer broadcasts than values, and the newest value is the last one.
+      {count, last} = drain_samples(1, first)
+      assert count < 50
+      assert last.current_value == 500
+
+      NotchMappingSession.cancel(pid)
+    end
+
+    defp drain_samples(count, last) do
+      receive do
+        {:sample_updated, state} -> drain_samples(count + 1, state)
+      after
+        200 -> {count, last}
+      end
     end
 
     test "broadcasts mapping_result on completion", context do

@@ -15,8 +15,7 @@ defmodule Trenino.Hardware.Calibration.SessionTest do
       Hardware.create_input(device.id, %{
         input_type: :analog,
         sensor: :mt6701,
-        i2c_address: 0x06,
-        sensitivity: 5
+        i2c_address: 0x06
       })
 
     {:ok, pid} = Hardware.start_calibration_session(input, @port)
@@ -73,7 +72,7 @@ defmodule Trenino.Hardware.Calibration.SessionTest do
     for v <- [2000, 2001, 1999], do: reading(pid, pin, v)
     :ok = Session.advance_step(pid)
 
-    assert_receive {:calibration_result, {:ok, %Calibration{} = cal}}, 1_000
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
 
     assert cal.circular
     assert cal.min_value == 15_000
@@ -95,6 +94,6 @@ defmodule Trenino.Hardware.Calibration.SessionTest do
     reading(pid, pin, 4100)
     :ok = Session.advance_step(pid)
 
-    assert_receive {:calibration_result, {:error, :range_too_small}}, 1_000
+    assert_receive {:calibration_result, _session, {:error, :range_too_small}}, 1_000
   end
 end

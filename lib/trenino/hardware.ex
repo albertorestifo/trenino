@@ -31,6 +31,8 @@ defmodule Trenino.Hardware do
 
   @max_gauges_per_device 4
   @gauge_firmware "3.3.0"
+  # Firmware that filters analog inputs (AnalogFilter) and streams raw samples.
+  @analog_filter_firmware "3.5.0"
 
   @doc """
   True when a firmware version string (as the device reports it) is a release at or
@@ -53,6 +55,17 @@ defmodule Trenino.Hardware do
   @doc "Lowest firmware version that drives gauges."
   @spec gauge_firmware_version() :: String.t()
   def gauge_firmware_version, do: @gauge_firmware
+
+  @doc """
+  Lowest firmware version that filters analog inputs with calibrated filter values and
+  streams raw samples (`SetRawStream` / `RawSample`).
+  """
+  @spec analog_filter_firmware_version() :: String.t()
+  def analog_filter_firmware_version, do: @analog_filter_firmware
+
+  @doc "True when a firmware version string filters analog inputs (see above)."
+  @spec analog_filter_firmware?(String.t() | nil) :: boolean()
+  def analog_filter_firmware?(version), do: firmware_at_least?(version, @analog_filter_firmware)
 
   @spec list_gauges(integer()) :: [Gauge.t()]
   def list_gauges(device_id),
@@ -403,6 +416,9 @@ defmodule Trenino.Hardware do
   defdelegate apply_configuration(port, device_id), to: Trenino.Hardware.ConfigurationManager
   defdelegate subscribe_configuration(), to: Trenino.Hardware.ConfigurationManager
   defdelegate subscribe_input_values(port), to: Trenino.Hardware.ConfigurationManager
+  defdelegate unsubscribe_input_values(port), to: Trenino.Hardware.ConfigurationManager
+  defdelegate subscribe_raw_samples(port), to: Trenino.Hardware.ConfigurationManager
+  defdelegate unsubscribe_raw_samples(port), to: Trenino.Hardware.ConfigurationManager
   defdelegate get_input_values(port), to: Trenino.Hardware.ConfigurationManager
 
   @doc """
@@ -625,13 +641,18 @@ defmodule Trenino.Hardware do
     |> Base.encode16(case: :lower)
   end
 
-  # ADC inputs keep their original shape so existing fingerprints don't change.
-  defp input_wire_config(%{sensor: :mt6701} = input) do
-    {input.pin, input.input_type, input.sensitivity, input.debounce, :mt6701, input.i2c_address}
+  # Analog inputs carry their effective filter values (the defaults when not measured);
+  # buttons carry none.
+  defp input_wire_config(%Input{sensor: :mt6701} = input) do
+    {input.pin, input.input_type, filter_wire_config(input), input.debounce, :mt6701,
+     input.i2c_address}
   end
 
-  defp input_wire_config(input),
-    do: {input.pin, input.input_type, input.sensitivity, input.debounce}
+  defp input_wire_config(%Input{} = input),
+    do: {input.pin, input.input_type, filter_wire_config(input), input.debounce}
+
+  defp filter_wire_config(%Input{input_type: :analog} = input), do: Input.filter_params(input)
+  defp filter_wire_config(%Input{}), do: nil
 
   # Mirrors ConfigurationManager.build_configure_message/4: only these reach the device.
   # The other display params (orientation, dot, alignment, min value) are applied in software.
@@ -1154,8 +1175,16 @@ defmodule Trenino.Hardware do
     * `:max_hardware_value` - Optional. Hardware max value (default: the input's sensor
       range, 1023 for the ADC and 16383 for an MT6701).
 
-  An angle-sensor input is calibrated as a circle (`circular: true`), so its lever may
-  cross the sensor's 0/max point anywhere.
+    * `:raw_stream` - Optional. Take samples from the raw stream and measure the noise
+      first (default: true when the device on `port` runs firmware #{@analog_filter_firmware}
+      or newer).
+
+    * `:owner` - Optional. The process the session belongs to; it stops when the owner
+      exits (default: the caller).
+
+  A session already running for the input is stopped first. An angle-sensor input is
+  calibrated as a circle (`circular: true`), so its lever may cross the sensor's 0/max
+  point anywhere.
 
   Returns `{:ok, pid}` on success.
   """
@@ -1166,6 +1195,8 @@ defmodule Trenino.Hardware do
       opts
       |> Keyword.put_new(:max_hardware_value, Input.max_raw_value(input))
       |> Keyword.put_new(:circular, Input.angle_sensor?(input))
+      |> Keyword.put_new_lazy(:raw_stream, fn -> analog_filter_port?(port) end)
+      |> Keyword.put_new(:owner, self())
       |> Keyword.merge(
         input_id: input.id,
         port: port,
@@ -1175,14 +1206,56 @@ defmodule Trenino.Hardware do
     SessionSupervisor.start_session(session_opts)
   end
 
+  @doc "True when the device connected on `port` runs firmware that filters analog inputs."
+  @spec analog_filter_port?(String.t()) :: boolean()
+  def analog_filter_port?(port) do
+    case Enum.find(Connection.connected_devices(), &(&1.port == port)) do
+      %{device_version: version} -> analog_filter_firmware?(version)
+      nil -> false
+    end
+  end
+
   @doc """
   Save calibration data for an input.
 
-  Creates or updates the calibration for the given input.
+  Creates or updates the calibration for the given input. With `filter: {hysteresis,
+  smoothing}` (chosen by a noise check, firmware 3.5.0) the input's filter values are
+  updated in the same transaction.
   """
-  @spec save_calibration(integer(), map()) ::
-          {:ok, Calibration.t()} | {:error, Ecto.Changeset.t()}
-  def save_calibration(input_id, attrs) do
+  @spec save_calibration(integer(), map(), keyword()) ::
+          {:ok, Calibration.t()} | {:error, Ecto.Changeset.t() | :not_found}
+  def save_calibration(input_id, attrs, opts \\ []) do
+    case Keyword.get(opts, :filter) do
+      nil ->
+        upsert_calibration(input_id, attrs)
+
+      {hysteresis, smoothing} ->
+        Repo.transact(fn ->
+          save_calibration_and_filter(input_id, attrs, hysteresis, smoothing)
+        end)
+    end
+  end
+
+  defp save_calibration_and_filter(input_id, attrs, hysteresis, smoothing) do
+    with {:ok, calibration} <- upsert_calibration(input_id, attrs),
+         {:ok, _input} <- update_input_filter(input_id, hysteresis, smoothing) do
+      {:ok, calibration}
+    end
+  end
+
+  defp update_input_filter(input_id, hysteresis, smoothing) do
+    case Repo.get(Input, input_id) do
+      nil ->
+        {:error, :not_found}
+
+      input ->
+        input
+        |> Input.changeset(%{filter_hysteresis: hysteresis, filter_smoothing: smoothing})
+        |> Repo.update()
+    end
+  end
+
+  defp upsert_calibration(input_id, attrs) do
     attrs_with_input = Map.put(attrs, :input_id, input_id)
 
     case Repo.get_by(Calibration, input_id: input_id) do

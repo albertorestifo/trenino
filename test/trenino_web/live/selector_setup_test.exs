@@ -25,7 +25,6 @@ defmodule TreninoWeb.SelectorSetupTest do
       Hardware.create_input(device.id, %{
         pin: 3,
         input_type: :analog,
-        sensitivity: 5,
         name: "Lights knob"
       })
 
@@ -40,7 +39,6 @@ defmodule TreninoWeb.SelectorSetupTest do
       Hardware.create_input(device.id, %{
         pin: 4,
         input_type: :analog,
-        sensitivity: 5,
         name: "Raw pot"
       })
 
@@ -78,6 +76,8 @@ defmodule TreninoWeb.SelectorSetupTest do
   # Readings reach the wizard through the page, once it watches the input.
   defp read(view, ctx, raw) do
     send(view.pid, {:input_value_updated, ctx.port, ctx.input.pin, raw})
+    # Readings after the first wait for the page's timer; the test fires it by hand.
+    send(view.pid, :flush_selector_reading)
     settle(view)
   end
 
@@ -191,6 +191,18 @@ defmodule TreninoWeb.SelectorSetupTest do
       assert has_element?(view, "#selector-position-1.bg-primary\\/10")
 
       assert read(view, ctx, 340) =~ "in a dead zone"
+    end
+
+    test "readings that follow quickly wait for the next update, newest winning",
+         %{view: view} = ctx do
+      for raw <- [500, 400, 340] do
+        send(view.pid, {:input_value_updated, ctx.port, ctx.input.pin, raw})
+      end
+
+      assert settle(view) =~ "in Position 2"
+
+      send(view.pid, :flush_selector_reading)
+      assert settle(view) =~ "in a dead zone"
     end
 
     test "uses the cached reading when the input is picked", ctx do

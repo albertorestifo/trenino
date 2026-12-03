@@ -10,6 +10,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
   - Broadcast configuration events to UI
   - Manage configuration timeouts
   - Store and broadcast input values
+  - Broadcast raw samples (firmware 3.5.0 raw stream) on their own topic
   """
 
   use GenServer
@@ -25,6 +26,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
   alias Trenino.Serial.Protocol.Configure
   alias Trenino.Serial.Protocol.InputValue
   alias Trenino.Serial.Protocol.ModuleError
+  alias Trenino.Serial.Protocol.RawSample
 
   require Logger
 
@@ -35,6 +37,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @module_error_window_ms 5_000
   @config_topic "hardware:configuration"
   @input_values_topic "hardware:input_values"
+  @raw_samples_topic "hardware:raw_samples"
 
   defmodule State do
     @moduledoc false
@@ -92,6 +95,29 @@ defmodule Trenino.Hardware.ConfigurationManager do
     # Ensure ConfigurationManager is listening to serial messages for this port
     GenServer.cast(__MODULE__, {:ensure_port_subscription, port})
     Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@input_values_topic}:#{port}")
+  end
+
+  @doc "Stop receiving input value updates for a port (every subscription of the caller)."
+  @spec unsubscribe_input_values(String.t()) :: :ok
+  def unsubscribe_input_values(port) do
+    Phoenix.PubSub.unsubscribe(Trenino.PubSub, "#{@input_values_topic}:#{port}")
+  end
+
+  @doc """
+  Subscribe to raw samples for a specific port: `{:raw_sample, port, pin, value}`, about
+  250 per second per input while its raw stream is on (see `SetRawStream`). They are
+  never sent as `:input_value_updated`.
+  """
+  @spec subscribe_raw_samples(String.t()) :: :ok | {:error, term()}
+  def subscribe_raw_samples(port) do
+    GenServer.cast(__MODULE__, {:ensure_port_subscription, port})
+    Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@raw_samples_topic}:#{port}")
+  end
+
+  @doc "Unsubscribe from raw samples for a port."
+  @spec unsubscribe_raw_samples(String.t()) :: :ok
+  def unsubscribe_raw_samples(port) do
+    Phoenix.PubSub.unsubscribe(Trenino.PubSub, "#{@raw_samples_topic}:#{port}")
   end
 
   @doc "Get current input values for a port"
@@ -296,6 +322,17 @@ defmodule Trenino.Hardware.ConfigurationManager do
   end
 
   @impl true
+  def handle_info({:serial_message, port, %RawSample{pin: pin, value: value}}, %State{} = state) do
+    Phoenix.PubSub.broadcast(
+      Trenino.PubSub,
+      "#{@raw_samples_topic}:#{port}",
+      {:raw_sample, port, pin, value}
+    )
+
+    {:noreply, state}
+  end
+
+  @impl true
   def handle_info({:serial_message, _port, _other_message}, %State{} = state) do
     {:noreply, state}
   end
@@ -350,7 +387,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
          # In-flight applies are keyed by config_id, so the same configuration can't be
          # applied to a second port until the first apply finishes.
          false <- Map.has_key?(state.in_flight, config_id),
-         :ok <- send_configuration_messages(port, config_id, parts) do
+         :ok <- send_configuration_messages(port, config_id, parts, analog_format(port)) do
       apply_ref = make_ref()
 
       timer_ref =
@@ -437,7 +474,12 @@ defmodule Trenino.Hardware.ConfigurationManager do
       else: {:error, :firmware_update_required}
   end
 
-  defp send_configuration_messages(port, config_id, []) do
+  # Firmware 3.5.0 filters analog inputs and takes the filter values in their Configure
+  # payloads; older firmware gets the legacy payloads (whose sensitivity byte did nothing).
+  defp analog_format(port),
+    do: if(Hardware.analog_filter_port?(port), do: :filter, else: :legacy)
+
+  defp send_configuration_messages(port, config_id, [], _analog_format) do
     Connection.send_message(port, %Configure{
       config_id: config_id,
       total_parts: 0,
@@ -446,7 +488,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
     })
   end
 
-  defp send_configuration_messages(port, config_id, config_parts) do
+  defp send_configuration_messages(port, config_id, config_parts, analog_format) do
     total_parts = length(config_parts)
 
     Logger.info(
@@ -456,7 +498,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
     config_parts
     |> Enum.with_index()
     |> Enum.reduce_while(:ok, fn {part, index}, :ok ->
-      message = build_configure_message(config_id, total_parts, index, part)
+      message = build_configure_message(config_id, total_parts, index, part, analog_format)
       Logger.info("  [#{index + 1}/#{total_parts}] #{inspect(message)}")
 
       case Connection.send_message(port, message) do
@@ -478,8 +520,11 @@ defmodule Trenino.Hardware.ConfigurationManager do
          config_id,
          total_parts,
          part_number,
-         {:input, %Input{input_type: :analog, sensor: :mt6701} = input}
+         {:input, %Input{input_type: :analog, sensor: :mt6701} = input},
+         analog_format
        ) do
+    {hysteresis, smoothing} = Input.filter_params(input)
+
     %Configure{
       config_id: config_id,
       total_parts: total_parts,
@@ -487,7 +532,9 @@ defmodule Trenino.Hardware.ConfigurationManager do
       input_type: :mt6701,
       i2c_address: input.i2c_address,
       pin: input.pin,
-      sensitivity: input.sensitivity
+      hysteresis: hysteresis,
+      smoothing: smoothing,
+      legacy: analog_format == :legacy
     }
   end
 
@@ -495,15 +542,20 @@ defmodule Trenino.Hardware.ConfigurationManager do
          config_id,
          total_parts,
          part_number,
-         {:input, %Input{input_type: :analog} = input}
+         {:input, %Input{input_type: :analog} = input},
+         analog_format
        ) do
+    {hysteresis, smoothing} = Input.filter_params(input)
+
     %Configure{
       config_id: config_id,
       total_parts: total_parts,
       part_number: part_number,
       input_type: :analog,
       pin: input.pin,
-      sensitivity: input.sensitivity
+      hysteresis: hysteresis,
+      smoothing: smoothing,
+      legacy: analog_format == :legacy
     }
   end
 
@@ -511,7 +563,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
          config_id,
          total_parts,
          part_number,
-         {:input, %Input{input_type: :button} = input}
+         {:input, %Input{input_type: :button} = input},
+         _analog_format
        ) do
     %Configure{
       config_id: config_id,
@@ -527,7 +580,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
          config_id,
          total_parts,
          part_number,
-         {:matrix, matrix}
+         {:matrix, matrix},
+         _analog_format
        ) do
     # Get row and col pins from the matrix association
     row_pins =
@@ -554,7 +608,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
          config_id,
          total_parts,
          part_number,
-         {:i2c_module, %I2cModule{module_chip: :ht16k33} = mod}
+         {:i2c_module, %I2cModule{module_chip: :ht16k33} = mod},
+         _analog_format
        ) do
     %Configure{
       config_id: config_id,
@@ -567,7 +622,13 @@ defmodule Trenino.Hardware.ConfigurationManager do
     }
   end
 
-  defp build_configure_message(config_id, total_parts, part_number, {:gauge, %Gauge{} = gauge}) do
+  defp build_configure_message(
+         config_id,
+         total_parts,
+         part_number,
+         {:gauge, %Gauge{} = gauge},
+         _analog_format
+       ) do
     %Configure{
       config_id: config_id,
       total_parts: total_parts,

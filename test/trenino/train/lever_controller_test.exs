@@ -469,7 +469,7 @@ defmodule Trenino.Train.LeverControllerTest do
       lever_config: lever_config
     } do
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 1})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, _calibration} =
         Hardware.save_calibration(input.id, %{
@@ -509,7 +509,7 @@ defmodule Trenino.Train.LeverControllerTest do
       {:ok, device} = Hardware.create_device(%{name: "Pro Micro #{test}"})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 2, input_type: :analog, sensitivity: 1})
+        Hardware.create_input(device.id, %{pin: 2, input_type: :analog})
 
       device_conn = %DeviceConnection{
         port: "/dev/cu.usbmodem#{System.unique_integer([:positive])}",
@@ -573,7 +573,6 @@ defmodule Trenino.Train.LeverControllerTest do
       Hardware.create_input(device.id, %{
         pin: 2,
         input_type: :analog,
-        sensitivity: 1,
         name: "Throttle pot"
       })
 

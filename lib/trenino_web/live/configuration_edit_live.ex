@@ -19,8 +19,10 @@ defmodule TreninoWeb.ConfigurationEditLive do
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Calibration.Session
   alias Trenino.Hardware.{ConfigId, Device, HT16K33, Input, Matrix, Output}
+  alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias TreninoWeb.ConfigurationEditLive.SensorHealth
+  alias TreninoWeb.ConfigurationEditLive.ValueThrottle
   alias TreninoWeb.MatrixTestWizard
 
   @sensor_check_ms 1_000
@@ -115,10 +117,11 @@ defmodule TreninoWeb.ConfigurationEditLive do
      |> assign(:matrices, [])
      |> assign(:outputs, [])
      |> assign(:input_values, %{})
+     |> assign(:throttled_pins, MapSet.new())
      |> assign(:new_mode, true)
      |> assign(:active_port, nil)
      |> assign(:modal_open, false)
-     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5})))
+     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog})))
      |> assign(:matrix_modal_open, false)
      |> assign(:matrix_row_pins_input, "")
      |> assign(:matrix_col_pins_input, "")
@@ -130,6 +133,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
      |> assign(:output_states, %{})
      |> assign(:applying, false)
      |> assign(:calibrating_input, nil)
+     |> assign(:calibration_session, nil)
      |> assign(:calibration_session_state, nil)
      |> assign(:show_apply_modal, false)
      |> assign(:show_delete_modal, false)
@@ -143,13 +147,14 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp mount_existing(socket, config_id) do
     case Hardware.get_device_by_config_id(config_id) do
       {:ok, device} ->
-        maybe_subscribe_on_connect(socket, config_id)
+        maybe_subscribe_on_connect(socket)
 
         {:ok, inputs} = Hardware.list_inputs(device.id)
         {:ok, matrices} = Hardware.list_matrices(device.id)
         {:ok, outputs} = Hardware.list_outputs(device.id)
         i2c_modules = Hardware.list_i2c_modules(device.id)
         active_port = find_active_port(config_id)
+        socket = if connected?(socket), do: watch_port(socket, active_port), else: socket
         input_values = if active_port, do: Hardware.get_input_values(active_port), else: %{}
         changeset = Device.changeset(device, %{})
 
@@ -162,12 +167,13 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:matrices, matrices)
          |> assign(:outputs, outputs)
          |> assign(:input_values, input_values)
+         |> assign(:throttled_pins, MapSet.new())
          |> assign(:new_mode, false)
          |> assign(:active_port, active_port)
          |> assign(:modal_open, false)
          |> assign(
            :form,
-           to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5}))
+           to_form(Input.changeset(%Input{}, %{input_type: :analog}))
          )
          |> assign(:matrix_modal_open, false)
          |> assign(:matrix_row_pins_input, "")
@@ -180,6 +186,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:output_states, %{})
          |> assign(:applying, false)
          |> assign(:calibrating_input, nil)
+         |> assign(:calibration_session, nil)
          |> assign(:calibration_session_state, nil)
          |> assign(:show_apply_modal, false)
          |> assign(:show_delete_modal, false)
@@ -209,16 +216,51 @@ defmodule TreninoWeb.ConfigurationEditLive do
     end)
   end
 
-  defp maybe_subscribe_on_connect(socket, config_id) do
+  defp maybe_subscribe_on_connect(socket) do
     if connected?(socket) do
       Hardware.subscribe_configuration()
       # Gauges saved elsewhere (MCP, another tab) show up here too.
       Phoenix.PubSub.subscribe(Trenino.PubSub, "train:gauges:configuration")
-      active_port = find_active_port(config_id)
-      if active_port, do: Hardware.subscribe_input_values(active_port)
       Process.send_after(self(), :check_sensors, @sensor_check_ms)
     end
   end
+
+  # Input values come from one controller at a time. Subscribing twice to a port would
+  # deliver every value twice, so the page keeps a single subscription and moves it.
+  defp watch_port(socket, nil), do: socket
+
+  defp watch_port(socket, port) do
+    case socket.private[:watched_port] do
+      ^port ->
+        socket
+
+      previous ->
+        if previous, do: Hardware.unsubscribe_input_values(previous)
+        Hardware.subscribe_input_values(port)
+        put_private(socket, :watched_port, port)
+    end
+  end
+
+  # Values held for a controller that changed or went away must not show up later.
+  defp reset_value_throttle(socket) do
+    socket
+    |> put_private(:value_throttle, ValueThrottle.reset(value_throttle(socket)))
+    |> assign(:throttled_pins, MapSet.new())
+  end
+
+  # Buttons and matrix buttons change rarely. Anything else is throttled: analog inputs
+  # (angle sensors too, which report on virtual pins) and a pin the page no longer
+  # lists but the controller still sends.
+  defp button_pin?(socket, pin) do
+    case Enum.find(socket.assigns.inputs, &(&1.pin == pin)) do
+      %Input{input_type: type} -> type != :analog
+      nil -> pin >= 128 and pin - 128 < matrix_button_count(socket.assigns.matrices)
+    end
+  end
+
+  # Matrix buttons are not in the inputs list; they use virtual pins from 128.
+  defp matrix_button_count(matrices),
+    do: matrices |> Enum.map(&(Matrix.num_rows(&1) * Matrix.num_cols(&1))) |> Enum.sum()
 
   # Angle sensors are watched from now: each gets the full silence window first.
   defp assign_sensor_health(socket) do
@@ -246,6 +288,40 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+
+  # The throttle lives in the socket's private data: changing it must not re-render.
+  defp value_throttle(socket), do: socket.private[:value_throttle] || ValueThrottle.new()
+
+  defp throttle_input_value(socket, pin, value) do
+    case ValueThrottle.push(value_throttle(socket), pin, value) do
+      {:show, throttle} ->
+        Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
+
+        {:noreply,
+         socket |> put_private(:value_throttle, throttle) |> show_input_values(%{pin => value})}
+
+      {:hold, throttle} ->
+        {:noreply, put_private(socket, :value_throttle, throttle)}
+    end
+  end
+
+  defp show_input_values(socket, values) when values == %{}, do: socket
+
+  defp show_input_values(socket, values) do
+    now = now_ms()
+    pins = Map.keys(values)
+
+    socket
+    |> assign(:input_values, Map.merge(socket.assigns.input_values, values))
+    |> update(:sensor_health, fn health ->
+      Enum.reduce(pins, health, &SensorHealth.seen(&2, &1, now))
+    end)
+    |> then(fn socket ->
+      if Enum.any?(pins, &MapSet.member?(socket.assigns.unresponsive_pins, &1)),
+        do: update(socket, :unresponsive_pins, &MapSet.difference(&1, MapSet.new(pins))),
+        else: socket
+    end)
+  end
 
   # Nav component events
   @impl true
@@ -315,7 +391,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
     {:noreply,
      socket
      |> assign(:modal_open, false)
-     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5})))
+     |> assign(:form, to_form(Input.changeset(%Input{}, %{input_type: :analog})))
      |> assign(:matrix_row_pins_input, "")
      |> assign(:matrix_col_pins_input, "")
      |> assign(:matrix_errors, %{})}
@@ -575,38 +651,14 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   @impl true
   def handle_event("apply_to_device", %{"port" => port}, socket) do
-    socket =
-      socket
-      |> assign(:applying, true)
-      |> assign(:show_apply_modal, false)
+    socket = assign(socket, :show_apply_modal, false)
 
-    case Hardware.apply_configuration(port, socket.assigns.device.id) do
-      {:ok, _config_id} ->
+    case start_apply(socket, port) do
+      {:ok, socket} ->
         {:noreply, socket}
 
-      {:error, :no_inputs} ->
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(:error, configuration_failure_message(:no_inputs))}
-
-      {:error, reason}
-      when reason in [:busy, :firmware_update_required, :gauge_pin_conflict, :too_many_modules] ->
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(:error, configuration_failure_message(reason))}
-
-      {:error, reason} ->
-        Logger.error("Failed to apply configuration to #{port}: #{inspect(reason)}")
-
-        {:noreply,
-         socket
-         |> assign(:applying, false)
-         |> put_flash(
-           :error,
-           "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
-         )}
+      {:error, reason, socket} ->
+        {:noreply, put_flash(socket, :error, apply_start_failure_message(port, reason))}
     end
   end
 
@@ -660,8 +712,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
     input = Enum.find(socket.assigns.inputs, &(&1.id == String.to_integer(id)))
 
     if input && socket.assigns.active_port do
-      Session.subscribe(input.id)
-      {:noreply, assign(socket, :calibrating_input, input)}
+      {:noreply, start_calibration(close_calibration(socket), input)}
     else
       {:noreply, put_flash(socket, :error, "Apply configuration to a device before calibrating")}
     end
@@ -722,22 +773,6 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   @impl true
-  def handle_event("update_input_sensitivity", %{"id" => id, "value" => value}, socket) do
-    input = Enum.find(socket.assigns.inputs, &(&1.id == String.to_integer(id)))
-
-    cond do
-      is_nil(input) ->
-        {:noreply, socket}
-
-      to_string(input.sensitivity) == String.trim(value) ->
-        {:noreply, socket}
-
-      true ->
-        save_input_sensitivity(socket, input, value)
-    end
-  end
-
-  @impl true
   def handle_event("update_output_name", %{"id" => id, "value" => name}, socket) do
     output = Enum.find(socket.assigns.outputs, &(&1.id == String.to_integer(id)))
 
@@ -780,24 +815,6 @@ defmodule TreninoWeb.ConfigurationEditLive do
       end
     else
       {:noreply, socket}
-    end
-  end
-
-  defp save_input_sensitivity(socket, %Input{} = input, value) do
-    case Hardware.update_input(input, %{sensitivity: String.trim(value)}) do
-      {:ok, _updated} ->
-        {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
-
-        {:noreply,
-         socket
-         |> assign(:inputs, inputs)
-         |> put_flash(
-           :info,
-           "Sensitivity saved. Apply the configuration to send it to the controller."
-         )}
-
-      {:error, _changeset} ->
-        {:noreply, put_flash(socket, :error, "Sensitivity must be a whole number from 1 to 10.")}
     end
   end
 
@@ -851,7 +868,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:modal_open, false)
          |> assign(
            :form,
-           to_form(Input.changeset(%Input{}, %{input_type: :analog, sensitivity: 5}))
+           to_form(Input.changeset(%Input{}, %{input_type: :analog}))
          )}
 
       {:error, changeset} ->
@@ -948,6 +965,132 @@ defmodule TreninoWeb.ConfigurationEditLive do
       else: errors
   end
 
+  # Sends the saved configuration; completion arrives as :configuration_applied or
+  # :configuration_failed.
+  defp start_apply(socket, port) do
+    socket = assign(socket, :applying, true)
+
+    case Hardware.apply_configuration(port, socket.assigns.device.id) do
+      {:ok, _config_id} -> {:ok, socket}
+      {:error, reason} -> {:error, reason, assign(socket, :applying, false)}
+    end
+  end
+
+  defp apply_start_failure_message(_port, reason)
+       when reason in [
+              :no_inputs,
+              :busy,
+              :firmware_update_required,
+              :gauge_pin_conflict,
+              :too_many_modules
+            ],
+       do: configuration_failure_message(reason)
+
+  defp apply_start_failure_message(port, reason) do
+    Logger.error("Failed to apply configuration to #{port}: #{inspect(reason)}")
+
+    "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
+  end
+
+  # This LiveView owns the session: it subscribes once, starts it (the session stops when
+  # this process exits) and only listens to events of that session.
+  defp start_calibration(socket, %Input{} = input) do
+    Session.subscribe(input.id)
+
+    case Hardware.start_calibration_session(input, socket.assigns.active_port) do
+      {:ok, pid} ->
+        socket
+        |> assign(:calibrating_input, input)
+        |> assign(:calibration_session, pid)
+        |> assign(:calibration_session_state, Session.get_public_state(pid))
+
+      {:error, reason} ->
+        Session.unsubscribe(input.id)
+        put_flash(socket, :error, calibration_start_failure_message(reason))
+    end
+  end
+
+  defp close_calibration(%{assigns: %{calibrating_input: nil}} = socket), do: socket
+
+  defp close_calibration(socket) do
+    if pid = socket.assigns.calibration_session, do: Session.cancel(pid)
+    Session.unsubscribe(socket.assigns.calibrating_input.id)
+
+    socket
+    |> assign(:calibrating_input, nil)
+    |> assign(:calibration_session, nil)
+    |> assign(:calibration_session_state, nil)
+  end
+
+  defp current_session?(socket, session),
+    do: session != nil and session == socket.assigns.calibration_session
+
+  # A calibration that chose new filter values sends them to the controller right away,
+  # when it runs firmware that uses them. If that can't start, the page shows the usual
+  # "apply needed" state.
+  defp after_calibration(socket, %Input{} = before, %Input{} = after_input) do
+    port = socket.assigns.active_port
+
+    if Input.filter_params(before) != Input.filter_params(after_input) and port != nil and
+         not socket.assigns.applying and Hardware.analog_filter_port?(port) do
+      case start_apply(socket, port) do
+        {:ok, socket} ->
+          put_flash(
+            socket,
+            :info,
+            "Calibration saved. Sending the new filtering to the controller."
+          )
+
+        {:error, reason, socket} ->
+          Logger.info("Automatic apply after calibration did not start: #{inspect(reason)}")
+
+          put_flash(
+            socket,
+            :info,
+            "Calibration saved. Apply the configuration to send the new filtering to the controller."
+          )
+      end
+    else
+      put_flash(socket, :info, "Calibration saved")
+    end
+  end
+
+  defp after_calibration(socket, _before, _after_input),
+    do: put_flash(socket, :info, "Calibration saved")
+
+  # A noise check chose the filtering: the wizard stays open on its result step until
+  # Done. Without one (older firmware) it closes, as it always has. Either way the
+  # session is over, so a repeated result is ignored.
+  defp show_calibration_result(socket, %Calibration{filter_level: level} = calibration)
+       when is_integer(level) do
+    state =
+      (socket.assigns.calibration_session_state || %{})
+      |> Map.merge(%{current_step: :complete, result: {:ok, calibration}, can_advance: false})
+
+    socket
+    |> assign(:calibration_session, nil)
+    |> assign(:calibration_session_state, state)
+  end
+
+  defp show_calibration_result(socket, _calibration), do: close_calibration(socket)
+
+  defp handle_calibration_result(socket, {:ok, %Calibration{} = calibration}) do
+    {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
+    before = socket.assigns.calibrating_input
+    after_input = Enum.find(inputs, &(&1.id == before.id))
+
+    socket
+    |> assign(:inputs, inputs)
+    |> show_calibration_result(calibration)
+    |> after_calibration(before, after_input)
+  end
+
+  defp handle_calibration_result(socket, {:error, reason}) do
+    socket
+    |> close_calibration()
+    |> put_flash(:error, calibration_failure_message(reason))
+  end
+
   defp calibration_failure_message(:range_too_small),
     do:
       "The lever moved less than 5°. Check that the magnet turns with the shaft, then calibrate again."
@@ -955,6 +1098,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp calibration_failure_message(:range_too_large),
     do:
       "The sensor turned almost a full circle, so the two ends can't be told apart. Check that the lever stops at both ends, then calibrate again."
+
+  defp calibration_failure_message(:superseded),
+    do: "Calibration of this input was started again in another window, so this one stopped."
 
   defp calibration_failure_message(reason) do
     Logger.error("Calibration failed: #{inspect(reason)}")
@@ -1013,53 +1159,36 @@ defmodule TreninoWeb.ConfigurationEditLive do
   # PubSub Event Handlers
 
   @impl true
-  def handle_info({:calibration_result, {:ok, _calibration}}, socket) do
-    {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
-
-    {:noreply,
-     socket
-     |> assign(:inputs, inputs)
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:info, "Calibration saved")}
-  end
-
-  @impl true
-  def handle_info({:calibration_result, {:error, reason}}, socket) do
-    {:noreply,
-     socket
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:error, calibration_failure_message(reason))}
+  def handle_info({:calibration_result, session, result}, socket) do
+    if current_session?(socket, session),
+      do: {:noreply, handle_calibration_result(socket, result)},
+      else: {:noreply, socket}
   end
 
   @impl true
   def handle_info(:calibration_cancelled, socket) do
-    {:noreply, assign(socket, :calibrating_input, nil)}
+    {:noreply, close_calibration(socket)}
   end
 
   @impl true
-  def handle_info({:calibration_error, reason}, socket) do
-    {:noreply,
-     socket
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:error, calibration_start_failure_message(reason))}
-  end
-
-  @impl true
-  def handle_info({event, state}, socket)
+  def handle_info({event, %{session: session} = state}, socket)
       when event in [:session_started, :step_changed, :sample_collected] do
-    {:noreply, assign(socket, :calibration_session_state, state)}
+    if current_session?(socket, session),
+      do: {:noreply, assign(socket, :calibration_session_state, state)},
+      else: {:noreply, socket}
   end
 
   @impl true
   # Apply events are broadcast for every configuration; only react to this page's own.
   def handle_info({:configuration_applied, port, %{id: id} = device, _config_id}, socket)
       when id == socket.assigns.device.id do
-    # Subscribe to input values for the new active port
-    Hardware.subscribe_input_values(port)
     refresh_gauges(socket, :applied)
 
+    # Values held from before the apply belong to the old pin layout.
     {:noreply,
      socket
+     |> reset_value_throttle()
+     |> watch_port(port)
      |> assign(:device, device)
      |> assign(:new_mode, false)
      |> assign(:active_port, port)
@@ -1078,22 +1207,43 @@ defmodule TreninoWeb.ConfigurationEditLive do
   end
 
   @impl true
-  def handle_info({:input_value_updated, _port, pin, value}, socket) do
-    new_values = Map.put(socket.assigns.input_values, pin, value)
-
-    socket =
-      socket
-      |> assign(:input_values, new_values)
-      |> update(:sensor_health, &SensorHealth.seen(&1, pin, now_ms()))
-      |> update(:unresponsive_pins, &MapSet.delete(&1, pin))
-
-    # Track tested buttons for matrix (virtual pins >= 128) when pressed
+  def handle_info({:input_value_updated, port, pin, value}, socket)
+      when port == socket.assigns.active_port do
+    # Track tested buttons for matrix (virtual pins >= 128) when pressed.
     socket =
       if pin >= 128 and value == 1 and socket.assigns.testing_matrix do
         update(socket, :matrix_tested_buttons, &MapSet.put(&1, pin))
       else
         socket
       end
+
+    # A button shows every press and release; everything else can flood the page.
+    if button_pin?(socket, pin) do
+      {:noreply, show_input_values(socket, %{pin => value})}
+    else
+      throttle_input_value(socket, pin, value)
+    end
+  end
+
+  # A value from a controller this page no longer shows.
+  def handle_info({:input_value_updated, _port, _pin, _value}, socket), do: {:noreply, socket}
+
+  @impl true
+  def handle_info(:flush_input_values, socket) do
+    {values, throttled_pins, throttle} = ValueThrottle.flush(value_throttle(socket), now_ms())
+
+    if ValueThrottle.running?(throttle),
+      do: Process.send_after(self(), :flush_input_values, ValueThrottle.interval_ms())
+
+    socket =
+      socket
+      |> put_private(:value_throttle, throttle)
+      |> show_input_values(values)
+
+    socket =
+      if throttled_pins == socket.assigns.throttled_pins,
+        do: socket,
+        else: assign(socket, :throttled_pins, throttled_pins)
 
     {:noreply, socket}
   end
@@ -1119,9 +1269,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
     socket =
       if active_port != socket.assigns.active_port do
-        if active_port do
-          Hardware.subscribe_input_values(active_port)
+        socket = reset_value_throttle(socket)
 
+        if active_port do
           socket
           |> assign(:active_port, active_port)
           |> assign_sensor_health()
@@ -1134,7 +1284,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
         socket
       end
 
-    {:noreply, socket}
+    {:noreply, watch_port(socket, active_port)}
   end
 
   @impl true
@@ -1228,7 +1378,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp mark_sensor_failed(socket, nil), do: socket
 
   defp mark_sensor_failed(socket, %Input{pin: pin}) do
+    # A reading held from before the failure must not bring the sensor back.
     socket
+    |> put_private(:value_throttle, ValueThrottle.discard(value_throttle(socket), pin))
     |> update(:sensor_health, &SensorHealth.failed(&1, pin))
     |> refresh_unresponsive()
   end
@@ -1327,6 +1479,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
           <.inputs_section
             inputs={@inputs}
             input_values={@input_values}
+            throttled_pins={@throttled_pins}
             active_port={@active_port}
             unresponsive_pins={@unresponsive_pins}
           />
@@ -1408,7 +1561,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
       module={TreninoWeb.CalibrationWizard}
       id="calibration-wizard"
       input={@calibrating_input}
-      port={@active_port}
+      session_pid={@calibration_session}
       session_state={@calibration_session_state}
     />
 

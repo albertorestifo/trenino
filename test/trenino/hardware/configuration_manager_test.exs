@@ -5,7 +5,9 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
   alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Serial.Protocol.ConfigurationError
   alias Trenino.Serial.Protocol.ConfigurationStored
+  alias Trenino.Serial.Protocol.Configure
   alias Trenino.Serial.Protocol.InputValue
+  alias Trenino.Serial.Protocol.RawSample
 
   @config_topic "hardware:configuration"
   @input_values_topic "hardware:input_values"
@@ -27,7 +29,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       %{device: device, port: unique_port()}
     end
@@ -294,8 +296,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
         Hardware.create_input(device.id, %{
           input_type: :analog,
           sensor: :mt6701,
-          i2c_address: 0x46,
-          sensitivity: 6
+          i2c_address: 0x46
         })
 
       %{device: device, input: input, port: unique_port()}
@@ -326,7 +327,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
                         input_type: :mt6701,
                         i2c_address: 0x46,
                         pin: 241,
-                        sensitivity: 6
+                        legacy: true
                       }}
 
       send(
@@ -342,6 +343,115 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       assert {:error, :firmware_update_required} =
                ConfigurationManager.apply_configuration(port, device.id)
+    end
+  end
+
+  describe "analog filter values" do
+    setup do
+      Mimic.set_mimic_global()
+      Mimic.stub(Circuits.UART, :enumerate, fn -> %{} end)
+      {:ok, device} = Hardware.create_device(%{name: "Filtered levers"})
+
+      {:ok, _} =
+        Hardware.create_input(device.id, %{
+          pin: 14,
+          input_type: :analog,
+          filter_hysteresis: 12,
+          filter_smoothing: 6
+        })
+
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 15, input_type: :analog})
+
+      {:ok, _} =
+        Hardware.create_input(device.id, %{
+          input_type: :analog,
+          sensor: :mt6701,
+          i2c_address: 0x06,
+          filter_hysteresis: 2,
+          filter_smoothing: 4
+        })
+
+      %{device: device, port: unique_port()}
+    end
+
+    defp apply_and_collect(device, port, version) do
+      test_pid = self()
+
+      Mimic.stub(Trenino.Serial.Connection, :connected_devices, fn ->
+        [%{port: port, device_version: version}]
+      end)
+
+      Mimic.stub(Trenino.Serial.Connection, :send_message, fn ^port, message ->
+        send(test_pid, {:configuration_message, message})
+        :ok
+      end)
+
+      assert {:ok, config_id} = ConfigurationManager.apply_configuration(port, device.id)
+
+      messages =
+        for _ <- 1..3 do
+          assert_receive {:configuration_message, %Configure{} = message}
+          message
+        end
+
+      send(
+        ConfigurationManager,
+        {:serial_message, port, %ConfigurationStored{config_id: config_id}}
+      )
+
+      Map.new(messages, &{&1.pin, &1})
+    end
+
+    test "firmware 3.5.0 gets the calibrated values, or the defaults", %{
+      device: device,
+      port: port
+    } do
+      parts = apply_and_collect(device, port, "3.5.0")
+
+      assert %Configure{input_type: :analog, hysteresis: 12, smoothing: 6, legacy: false} =
+               parts[14]
+
+      assert %Configure{input_type: :analog, hysteresis: 3, smoothing: 5, legacy: false} =
+               parts[15]
+
+      assert %Configure{input_type: :mt6701, hysteresis: 2, smoothing: 4, legacy: false} =
+               parts[240]
+
+      for {_pin, part} <- parts do
+        assert {:ok, bin} = Configure.encode(part)
+        assert byte_size(bin) == if(part.input_type == :mt6701, do: 12, else: 11)
+      end
+    end
+
+    test "older firmware gets the legacy payloads", %{device: device, port: port} do
+      parts = apply_and_collect(device, port, "3.4.0")
+
+      for {_pin, part} <- parts do
+        assert part.legacy
+        assert {:ok, bin} = Configure.encode(part)
+        # [pin][5] or [address][pin][5]
+        assert :binary.last(bin) == 5
+        assert byte_size(bin) == if(part.input_type == :mt6701, do: 11, else: 10)
+      end
+    end
+  end
+
+  describe "handle_info/2 - RawSample messages" do
+    test "broadcasts on the raw sample topic only" do
+      port = unique_port()
+      :ok = Hardware.subscribe_raw_samples(port)
+      :ok = Hardware.subscribe_input_values(port)
+
+      send(ConfigurationManager, {:serial_message, port, %RawSample{pin: 5, value: 511}})
+
+      assert_receive {:raw_sample, ^port, 5, 511}
+      refute_received {:input_value_updated, ^port, _, _}
+      assert ConfigurationManager.get_input_values(port) == %{}
+
+      :ok = Hardware.unsubscribe_raw_samples(port)
+      send(ConfigurationManager, {:serial_message, port, %RawSample{pin: 5, value: 512}})
+      :sys.get_state(ConfigurationManager)
+      refute_received {:raw_sample, ^port, 5, 512}
     end
   end
 
@@ -460,7 +570,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       port = unique_port()
       Phoenix.PubSub.subscribe(Trenino.PubSub, @config_topic)
@@ -508,7 +618,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       {:ok, device} = Hardware.create_device(%{name: "Silent Device"})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       port = unique_port()
       Mimic.stub(Trenino.Serial.Connection, :send_message, fn ^port, _ -> :ok end)

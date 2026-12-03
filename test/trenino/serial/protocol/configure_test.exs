@@ -2,50 +2,52 @@ defmodule Trenino.Serial.Protocol.ConfigureTest do
   use ExUnit.Case, async: true
   alias Trenino.Serial.Protocol.Configure
 
-  describe "encode/1 - analog" do
-    test "encodes correctly" do
+  describe "analog (0x00)" do
+    test "encodes and decodes hysteresis and smoothing" do
       msg = %Configure{
         config_id: 1,
         total_parts: 1,
         part_number: 0,
         input_type: :analog,
         pin: 3,
-        sensitivity: 10
+        hysteresis: 12,
+        smoothing: 6
       }
 
-      assert {:ok, <<0x02, 1::little-32, 1, 0, 0x00, 3, 10>>} = Configure.encode(msg)
-    end
-  end
-
-  describe "MT6701 (0x08)" do
-    test "encodes and decodes the 3-byte payload" do
-      msg = %Configure{
-        config_id: 7,
-        total_parts: 2,
-        part_number: 1,
-        input_type: :mt6701,
-        i2c_address: 0x46,
-        pin: 241,
-        sensitivity: 6
-      }
-
-      assert {:ok, <<0x02, 7::little-32, 2, 1, 0x08, 0x46, 241, 6>> = bin} = Configure.encode(msg)
+      assert {:ok, <<0x02, 1::little-32, 1, 0, 0x00, 3, 12, 6>> = bin} = Configure.encode(msg)
       <<0x02, body::binary>> = bin
       assert {:ok, ^msg} = Configure.decode_body(body)
     end
 
-    test "refuses an out-of-range field" do
+    test "encodes the legacy payload with sensitivity 5 for older firmware" do
       msg = %Configure{
-        config_id: 7,
+        config_id: 1,
         total_parts: 1,
         part_number: 0,
-        input_type: :mt6701,
-        i2c_address: 0x46,
-        pin: 241,
-        sensitivity: 11
+        input_type: :analog,
+        pin: 3,
+        hysteresis: 12,
+        smoothing: 6,
+        legacy: true
       }
 
-      assert {:error, :invalid_mt6701_configuration} = Configure.encode(msg)
+      assert {:ok, <<0x02, 1::little-32, 1, 0, 0x00, 3, 5>> = bin} = Configure.encode(msg)
+      <<0x02, body::binary>> = bin
+
+      assert {:ok, %Configure{legacy: true, pin: 3, hysteresis: nil, smoothing: nil}} =
+               Configure.decode_body(body)
+    end
+
+    test "refuses filter values outside the firmware's range" do
+      base = %Configure{config_id: 1, total_parts: 1, part_number: 0, input_type: :analog, pin: 3}
+
+      for {h, s} <- [{0, 3}, {65, 3}, {3, 7}, {nil, 3}, {3, nil}] do
+        assert {:error, :invalid_analog_configuration} =
+                 Configure.encode(%{base | hysteresis: h, smoothing: s})
+      end
+
+      assert {:ok, _} = Configure.encode(%{base | hysteresis: 64, smoothing: 0})
+      assert {:ok, _} = Configure.encode(%{base | hysteresis: 1, smoothing: 6})
     end
   end
 

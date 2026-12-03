@@ -95,3 +95,6 @@ config :trenino, :serial_discovery_settle_ms, 0
 # Beta features are on in tests; tests for the gated-off state switch to
 # :setting (see Trenino.Beta)
 config :trenino, :beta_features, :all
+
+# Live values reach the pages on a timer; tests flush by hand instead of racing it.
+config :trenino, :input_value_display_interval_ms, 60_000

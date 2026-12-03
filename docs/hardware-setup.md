@@ -62,18 +62,20 @@ For each physical input on your device:
    - **Name** - A friendly label shown in train configuration selectors (e.g., "Throttle Lever", "Horn Button")
    - **Pin Number** - The ADC pin on your microcontroller
    - **Input Type** - Analog or Digital
-   - **Sensitivity** - Value change threshold (1-10, default 5)
 4. Save the input
 
-### Sensitivity Setting
+### Filtering
 
-The sensitivity value determines how much the input must change before sending an update. Lower values = more responsive but more network traffic.
+With controller firmware **3.5.0** or newer, the controller filters every analog input:
+movement is followed at once, and at rest the value stays still instead of flickering
+between neighbouring readings. How strongly it filters is not a setting: calibration
+measures the input's noise and chooses the lightest filtering that keeps it still (see
+[Noise check](#noise-check)).
 
-| Value | Use Case |
-|-------|----------|
-| 1-2 | Train levers, especially notches that cover a short part of the travel |
-| 5 | Default, good balance |
-| 8-10 | Noisy inputs, reduce chatter |
+The **Filtering** column of the inputs table shows the result: **Light**, **Medium** or
+**Heavy** with the measured noise (for example "Light · noise ±1"). **Default** means the
+input was not calibrated with firmware 3.5.0 yet; it uses a light default filter until
+then. Older firmware does not filter.
 
 ## Connecting Your Device
 
@@ -147,8 +149,9 @@ Calibration works as for other levers, with two differences:
 - The first step shows the live angle. Move the lever end to end before pressing Start:
   the angle should change smoothly. If it stays still or jumps, check the magnet and the
   gap.
-- Holding a position needs one fresh reading, not a run of samples: a magnetic sensor
-  at rest only sends every 2 seconds.
+- With firmware 3.4.x, holding a position needs one fresh reading, not a run of samples:
+  a magnetic sensor at rest only sends every 2 seconds. With firmware 3.5.0 the noise
+  check and the holds work as for other inputs.
 
 The sensor's 0°/360° point can be anywhere in the lever's travel: Trenino follows the
 lever round the circle, so there is no need to align the magnet. A calibration fails if
@@ -213,6 +216,18 @@ see [Calibrating](#calibrating) under Magnetic Angle Sensors.
 
 ### Calibration Steps
 
+**Noise check** (firmware 3.5.0 or newer)<a id="noise-check"></a>
+- Take your hand off the lever. If it stays where you leave it, leave it near the middle
+- The controller streams unfiltered readings for 2 seconds and Trenino measures the noise
+- If the lever moved or was touched during the check, it is measured again (up to three
+  times; then the check accepts what it measured)
+- If no data arrives, the wizard says so: apply the configuration to the controller and
+  check its cable
+- The wizard moves on to the next step by itself
+
+With older firmware there is no noise check, and the wizard says that updating the
+firmware enables automatic filtering.
+
 **Step 1: Minimum Position**
 - Move your input to its minimum position (e.g., throttle fully closed)
 - Hold steady while samples are collected
@@ -229,12 +244,20 @@ see [Calibrating](#calibrating) under Magnetic Angle Sensors.
 - Hold steady while samples are collected
 - Click **Finish** to save calibration
 
+With firmware 3.5.0 each end is where the lever rested during the last half second
+before you pressed Next, moved inward by the filter's resolution at rest so the
+filtered value can still reach 0% and 100%.
+
 ### Calibration Results
 
-After calibration, you'll see:
-- **Min Value** - Lowest detected ADC reading
-- **Max Value** - Highest detected ADC reading
-- **Detected Notches** - If your input has detents, they're automatically found
+After a calibration with the noise check, the wizard shows the chosen filtering, for
+example "Light · noise ±1". Heavy filtering adds a hint to check the wiring: a loose
+ground, a long unshielded cable or a potentiometer above 10 kΩ. If even the heaviest
+filtering cannot keep the input still, the wizard says so.
+
+When the filtering changed and the controller is connected, Trenino applies the
+configuration right away so the controller uses it. If that can't happen, the page asks
+you to apply the configuration as usual.
 
 ## Troubleshooting
 
@@ -247,10 +270,11 @@ After calibration, you'll see:
 
 ### Erratic Input Values
 
-1. Increase sensitivity setting to filter noise
-2. Check for loose connections
-3. Add hardware filtering (capacitor) if needed
-4. Re-run calibration
+1. Update the controller firmware to 3.5.0 or newer and re-run calibration: the noise
+   check chooses the filtering
+2. If the Filtering column says **Heavy**, check for loose connections, a loose ground or
+   a long unshielded cable
+3. Add hardware filtering (a capacitor) if needed
 
 ### Configuration Won't Apply
 

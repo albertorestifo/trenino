@@ -40,7 +40,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 1, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 1, input_type: :analog})
 
       {:ok, found} = Hardware.get_device(device.id, preload: [:inputs])
 
@@ -66,7 +66,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.update_device(device, %{config_id: 12_345})
 
       {:ok, _input} =
-        Hardware.create_input(device.id, %{pin: 1, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 1, input_type: :analog})
 
       {:ok, found} = Hardware.get_device_by_config_id(12_345)
 
@@ -135,7 +135,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, _input1} =
-        Hardware.create_input(device.id, %{pin: 1, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 1, input_type: :analog})
 
       {:ok, _input2} =
         Hardware.create_input(device.id, %{pin: 2, input_type: :button, debounce: 50})
@@ -150,7 +150,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 1, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 1, input_type: :analog})
 
       # Add calibration
       {:ok, _calibration} =
@@ -183,27 +183,64 @@ defmodule Trenino.HardwareTest do
     end
   end
 
+  describe "save_calibration/3 with filter values" do
+    setup do
+      {:ok, device} = Hardware.create_device(%{name: "Filter Device"})
+      {:ok, input} = Hardware.create_input(device.id, %{pin: 4, input_type: :analog})
+      %{input: input}
+    end
+
+    @attrs %{
+      min_value: 10,
+      max_value: 1000,
+      max_hardware_value: 1023,
+      is_inverted: false,
+      has_rollover: false,
+      noise_sigma: 1.234,
+      noise_peak_to_peak: 3,
+      filter_level: 5
+    }
+
+    test "saves the noise fields and the input's filter values together", %{input: input} do
+      assert {:ok, %Calibration{noise_sigma: 1.23, filter_level: 5}} =
+               Hardware.save_calibration(input.id, @attrs, filter: {4, 5})
+
+      assert {:ok, %Input{filter_hysteresis: 4, filter_smoothing: 5}} =
+               Hardware.get_input(input.id)
+    end
+
+    test "saves neither when the filter values are invalid", %{input: input} do
+      assert {:error, %Ecto.Changeset{}} =
+               Hardware.save_calibration(input.id, @attrs, filter: {99, 5})
+
+      assert {:ok, %Input{filter_hysteresis: nil, calibration: nil}} =
+               Hardware.get_input(input.id, preload: [:calibration])
+    end
+  end
+
   describe "create_input/2" do
     test "creates input with valid attributes" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
-      attrs = %{pin: 5, input_type: :analog, sensitivity: 7}
+      attrs = %{pin: 5, input_type: :analog}
 
       assert {:ok, %Input{} = input} = Hardware.create_input(device.id, attrs)
       assert input.device_id == device.id
       assert input.pin == 5
       assert input.input_type == :analog
-      assert input.sensitivity == 7
+      # Not measured yet: the filter defaults apply.
+      assert input.filter_hysteresis == nil
+      assert input.filter_smoothing == nil
+      assert Input.filter_params(input) == {3, 5}
     end
 
     test "creates input with string keys (from form params)" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
-      attrs = %{"pin" => "5", "input_type" => "analog", "sensitivity" => "7"}
+      attrs = %{"pin" => "5", "input_type" => "analog"}
 
       assert {:ok, %Input{} = input} = Hardware.create_input(device.id, attrs)
       assert input.device_id == device.id
       assert input.pin == 5
       assert input.input_type == :analog
-      assert input.sensitivity == 7
     end
 
     test "returns error changeset with missing required fields" do
@@ -215,42 +252,50 @@ defmodule Trenino.HardwareTest do
       # input_type is always required
       assert %{input_type: ["can't be blank"]} = errors
       # Note: pin is only required for analog/button types, not matrix
-      # Note: sensitivity is now only required when input_type is :analog
     end
 
     test "validates pin must be between 0 and 127 for analog" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       # Pin too low
-      attrs = %{pin: -1, input_type: :analog, sensitivity: 5}
+      attrs = %{pin: -1, input_type: :analog}
       assert {:error, changeset} = Hardware.create_input(device.id, attrs)
       assert %{pin: ["must be between 0 and 127 for physical inputs"]} = errors_on(changeset)
 
       # Pin too high
-      attrs = %{pin: 128, input_type: :analog, sensitivity: 5}
+      attrs = %{pin: 128, input_type: :analog}
       assert {:error, changeset} = Hardware.create_input(device.id, attrs)
       assert %{pin: ["must be between 0 and 127 for physical inputs"]} = errors_on(changeset)
     end
 
-    test "validates sensitivity must be greater than 0" do
+    test "validates the filter values" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
-      attrs = %{pin: 5, input_type: :analog, sensitivity: 0}
 
+      attrs = %{pin: 5, input_type: :analog, filter_hysteresis: 0, filter_smoothing: 7}
       assert {:error, changeset} = Hardware.create_input(device.id, attrs)
-      assert %{sensitivity: ["must be greater than 0"]} = errors_on(changeset)
-    end
 
-    test "validates sensitivity must be less than or equal to 10" do
-      {:ok, device} = Hardware.create_device(%{name: "Test Device"})
-      attrs = %{pin: 5, input_type: :analog, sensitivity: 11}
+      assert %{
+               filter_hysteresis: ["must be greater than or equal to 1"],
+               filter_smoothing: ["must be less than or equal to 6"]
+             } = errors_on(changeset)
 
+      attrs = %{pin: 5, input_type: :analog, filter_hysteresis: 65, filter_smoothing: -1}
       assert {:error, changeset} = Hardware.create_input(device.id, attrs)
-      assert %{sensitivity: ["must be less than or equal to 10"]} = errors_on(changeset)
+
+      assert %{
+               filter_hysteresis: ["must be less than or equal to 64"],
+               filter_smoothing: ["must be greater than or equal to 0"]
+             } = errors_on(changeset)
+
+      attrs = %{pin: 5, input_type: :analog, filter_hysteresis: 24, filter_smoothing: 6}
+
+      assert {:ok, %Input{filter_hysteresis: 24, filter_smoothing: 6}} =
+               Hardware.create_input(device.id, attrs)
     end
 
     test "enforces unique pin per device" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
-      attrs = %{pin: 5, input_type: :analog, sensitivity: 5}
+      attrs = %{pin: 5, input_type: :analog}
 
       assert {:ok, _input1} = Hardware.create_input(device.id, attrs)
       assert {:error, changeset} = Hardware.create_input(device.id, attrs)
@@ -260,7 +305,7 @@ defmodule Trenino.HardwareTest do
     test "allows same pin on different devices" do
       {:ok, device1} = Hardware.create_device(%{name: "Device 1"})
       {:ok, device2} = Hardware.create_device(%{name: "Device 2"})
-      attrs = %{pin: 5, input_type: :analog, sensitivity: 5}
+      attrs = %{pin: 5, input_type: :analog}
 
       assert {:ok, _input1} = Hardware.create_input(device1.id, attrs)
       assert {:ok, _input2} = Hardware.create_input(device2.id, attrs)
@@ -277,9 +322,9 @@ defmodule Trenino.HardwareTest do
     test "returns inputs ordered by pin" do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 2, input_type: :analog, sensitivity: 5})
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 2, input_type: :analog})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       assert {:ok, inputs} = Hardware.list_inputs(device.id)
 
@@ -291,8 +336,8 @@ defmodule Trenino.HardwareTest do
       {:ok, device1} = Hardware.create_device(%{name: "Device 1"})
       {:ok, device2} = Hardware.create_device(%{name: "Device 2"})
 
-      {:ok, _} = Hardware.create_input(device1.id, %{pin: 1, input_type: :analog, sensitivity: 5})
-      {:ok, _} = Hardware.create_input(device2.id, %{pin: 2, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device1.id, %{pin: 1, input_type: :analog})
+      {:ok, _} = Hardware.create_input(device2.id, %{pin: 2, input_type: :analog})
 
       assert {:ok, inputs} = Hardware.list_inputs(device1.id)
       assert length(inputs) == 1
@@ -305,7 +350,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       assert {:ok, %Input{}} = Hardware.delete_input(input.id)
       assert {:ok, []} = Hardware.list_inputs(device.id)
@@ -315,7 +360,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       assert {:ok, %Input{}} = Hardware.delete_input(input)
       assert {:ok, []} = Hardware.list_inputs(device.id)
@@ -329,7 +374,7 @@ defmodule Trenino.HardwareTest do
       {:ok, device} = Hardware.create_device(%{name: "Levers"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, _calibration} =
         Hardware.save_calibration(input.id, %{
@@ -519,7 +564,7 @@ defmodule Trenino.HardwareTest do
         })
 
       {:ok, _analog} =
-        Hardware.create_input(device.id, %{pin: 0, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 0, input_type: :analog})
 
       {:ok, inputs} = Hardware.list_inputs(device.id)
       assert length(inputs) == 1
@@ -537,7 +582,7 @@ defmodule Trenino.HardwareTest do
         })
 
       {:ok, _analog} =
-        Hardware.create_input(device.id, %{pin: 0, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 0, input_type: :analog})
 
       {:ok, inputs} = Hardware.list_inputs(device.id, include_virtual_buttons: true)
       assert length(inputs) == 5

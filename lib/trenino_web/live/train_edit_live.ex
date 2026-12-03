@@ -39,6 +39,7 @@ defmodule TreninoWeb.TrainEditLive do
   alias Trenino.Train.LeverController
   alias Trenino.Train.LeverSetup
   alias Trenino.Train.ScriptRunner
+  alias TreninoWeb.ConfigurationEditLive.ValueThrottle
   alias TreninoWeb.SelectorWizard
   alias TreninoWeb.SequenceManagerComponent
 
@@ -1248,8 +1249,32 @@ defmodule TreninoWeb.TrainEditLive do
         {:input_value_updated, port, pin, value},
         %{assigns: %{selector_watch: {port, pin}}} = socket
       ) do
-    send_update(SelectorWizard, id: "selector-wizard", reading: value)
-    {:noreply, socket}
+    # A turning knob sends hundreds of readings a second; the wizard only needs the
+    # newest, a few times a second.
+    case ValueThrottle.push(selector_throttle(socket), pin, value) do
+      {:show, throttle} ->
+        Process.send_after(self(), :flush_selector_reading, ValueThrottle.interval_ms())
+        send_update(SelectorWizard, id: "selector-wizard", reading: value)
+        {:noreply, put_private(socket, :selector_throttle, throttle)}
+
+      {:hold, throttle} ->
+        {:noreply, put_private(socket, :selector_throttle, throttle)}
+    end
+  end
+
+  def handle_info(:flush_selector_reading, socket) do
+    {values, _throttled, throttle} =
+      ValueThrottle.flush(selector_throttle(socket), System.monotonic_time(:millisecond))
+
+    if ValueThrottle.running?(throttle),
+      do: Process.send_after(self(), :flush_selector_reading, ValueThrottle.interval_ms())
+
+    with {_port, pin} <- socket.assigns.selector_watch,
+         {:ok, value} <- Map.fetch(values, pin) do
+      send_update(SelectorWizard, id: "selector-wizard", reading: value)
+    end
+
+    {:noreply, put_private(socket, :selector_throttle, throttle)}
   end
 
   def handle_info({:input_value_updated, port, pin, value}, socket) do
@@ -1449,7 +1474,9 @@ defmodule TreninoWeb.TrainEditLive do
         :error -> :ok
       end
 
+      # A reading held for the input watched before must not reach this one.
       socket
+      |> put_private(:selector_throttle, ValueThrottle.reset(selector_throttle(socket)))
       |> subscribe_port(port)
       |> assign(:selector_watch, {port, input.pin})
     else
@@ -1458,6 +1485,8 @@ defmodule TreninoWeb.TrainEditLive do
         assign(socket, :selector_watch, nil)
     end
   end
+
+  defp selector_throttle(socket), do: socket.private[:selector_throttle] || ValueThrottle.new()
 
   # PubSub subscriptions last as long as the page, so each port is
   # subscribed to once.

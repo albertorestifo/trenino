@@ -33,7 +33,6 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       # input_type is always required
       assert %{input_type: ["can't be blank"]} = errors_on(changeset)
       # Note: pin is only required for analog/button types, not matrix
-      # Note: sensitivity is only required when input_type is :analog
     end
 
     test "validates pin is required for analog type" do
@@ -52,39 +51,41 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
 
     test "validates pin range for analog" do
       changeset =
-        Input.changeset(%Input{}, %{pin: -1, input_type: :analog, sensitivity: 5, device_id: 1})
+        Input.changeset(%Input{}, %{pin: -1, input_type: :analog, device_id: 1})
 
       refute changeset.valid?
       assert %{pin: ["must be between 0 and 127 for physical inputs"]} = errors_on(changeset)
 
       changeset =
-        Input.changeset(%Input{}, %{pin: 128, input_type: :analog, sensitivity: 5, device_id: 1})
+        Input.changeset(%Input{}, %{pin: 128, input_type: :analog, device_id: 1})
 
       refute changeset.valid?
       assert %{pin: ["must be between 0 and 127 for physical inputs"]} = errors_on(changeset)
 
       changeset =
-        Input.changeset(%Input{}, %{pin: 0, input_type: :analog, sensitivity: 5, device_id: 1})
+        Input.changeset(%Input{}, %{pin: 0, input_type: :analog, device_id: 1})
 
       assert changeset.valid?
     end
 
-    test "validates sensitivity range" do
+    test "validates the filter values" do
       changeset =
-        Input.changeset(%Input{}, %{pin: 5, input_type: :analog, sensitivity: 0, device_id: 1})
+        Input.changeset(%Input{}, %{
+          pin: 5,
+          input_type: :analog,
+          device_id: 1,
+          filter_hysteresis: 65,
+          filter_smoothing: 7
+        })
 
       refute changeset.valid?
-      assert %{sensitivity: ["must be greater than 0"]} = errors_on(changeset)
 
-      changeset =
-        Input.changeset(%Input{}, %{pin: 5, input_type: :analog, sensitivity: 11, device_id: 1})
+      assert %{
+               filter_hysteresis: ["must be less than or equal to 64"],
+               filter_smoothing: ["must be less than or equal to 6"]
+             } = errors_on(changeset)
 
-      refute changeset.valid?
-      assert %{sensitivity: ["must be less than or equal to 10"]} = errors_on(changeset)
-
-      changeset =
-        Input.changeset(%Input{}, %{pin: 5, input_type: :analog, sensitivity: 10, device_id: 1})
-
+      changeset = Input.changeset(%Input{}, %{pin: 5, input_type: :analog, device_id: 1})
       assert changeset.valid?
     end
   end
@@ -139,12 +140,11 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       assert %{debounce: ["can't be blank"]} = errors_on(changeset)
     end
 
-    test "does not require sensitivity for button input" do
+    test "needs nothing else for a button input" do
       changeset =
         Input.changeset(%Input{}, %{pin: 5, input_type: :button, debounce: 20, device_id: 1})
 
       assert changeset.valid?
-      # No sensitivity error for button type
       assert errors_on(changeset) == %{}
     end
   end
@@ -157,8 +157,7 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
         Hardware.create_input(device.id, %{
           pin: 5,
           name: "Throttle",
-          input_type: :analog,
-          sensitivity: 5
+          input_type: :analog
         })
 
       {:ok, matrix} =
@@ -310,46 +309,54 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       refute has_element?(view, "#output-actions-#{output.id}")
     end
 
-    test "changes the sensitivity of an existing analog input", %{
+    test "the inputs table has a read-only Filtering column", %{
       conn: conn,
       device: device,
       input: input
     } do
-      {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
-
-      html =
-        view
-        |> element("#input-sensitivity-#{input.id}")
-        |> render_blur(%{"value" => "8"})
-
-      assert html =~ "Sensitivity saved"
-      assert {:ok, %Input{sensitivity: 8}} = Hardware.get_input(input.id)
-      assert has_element?(view, "#input-sensitivity-#{input.id}[value='8']")
-    end
-
-    test "rejects an out-of-range sensitivity and keeps the saved value", %{
-      conn: conn,
-      device: device,
-      input: input
-    } do
-      {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
-
-      html =
-        view
-        |> element("#input-sensitivity-#{input.id}")
-        |> render_blur(%{"value" => "11"})
-
-      assert html =~ "Sensitivity must be a whole number from 1 to 10."
-      assert {:ok, %Input{sensitivity: 5}} = Hardware.get_input(input.id)
-    end
-
-    test "button inputs have no sensitivity field", %{conn: conn, device: device} do
       {:ok, button} =
         Hardware.create_input(device.id, %{pin: 7, input_type: :button, debounce: 20})
 
+      {:ok, measured} =
+        Hardware.create_input(device.id, %{
+          pin: 8,
+          input_type: :analog,
+          filter_hysteresis: 12,
+          filter_smoothing: 6
+        })
+
+      {:ok, _} =
+        Hardware.save_calibration(measured.id, %{
+          min_value: 10,
+          max_value: 1000,
+          max_hardware_value: 1023,
+          is_inverted: false,
+          has_rollover: false,
+          noise_sigma: 4.45,
+          noise_peak_to_peak: 23,
+          filter_level: 8
+        })
+
+      {:ok, view, html} = live(conn, ~p"/configurations/#{device.config_id}")
+
+      assert has_element?(view, "#inputs th", "Filtering")
+      refute html =~ "Sensitivity"
+      refute has_element?(view, "[phx-blur=update_input_sensitivity]")
+
+      assert has_element?(view, "#input-filtering-#{input.id}", "Default")
+      assert has_element?(view, "#input-filtering-#{input.id}", "calibrate to measure")
+      assert has_element?(view, "#input-filtering-#{measured.id}", "Heavy")
+      assert has_element?(view, "#input-filtering-#{measured.id}", "noise ±12")
+      refute has_element?(view, "#input-filtering-#{button.id}")
+    end
+
+    test "the add-input form has no sensitivity field", %{conn: conn, device: device} do
       {:ok, view, _} = live(conn, ~p"/configurations/#{device.config_id}")
 
-      refute has_element?(view, "#input-sensitivity-#{button.id}")
+      html = view |> element("#add-input") |> render_click()
+
+      refute html =~ "Sensitivity"
+      refute has_element?(view, "input[name='input[sensitivity]']")
     end
   end
 
@@ -361,12 +368,12 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
 
     test "creates inputs for device", %{device: device} do
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       assert input.device_id == device.id
       assert input.pin == 5
       assert input.input_type == :analog
-      assert input.sensitivity == 5
+      assert Input.filter_params(input) == {3, 5}
     end
 
     test "creates button input for device", %{device: device} do
@@ -377,13 +384,12 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       assert input.pin == 5
       assert input.input_type == :button
       assert input.debounce == 20
-      assert input.sensitivity == nil
     end
 
     test "lists inputs ordered by pin", %{device: device} do
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 2, input_type: :analog, sensitivity: 5})
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 2, input_type: :analog})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, inputs} = Hardware.list_inputs(device.id)
       pins = Enum.map(inputs, & &1.pin)
@@ -392,9 +398,9 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
     end
 
     test "lists both analog and button inputs ordered by pin", %{device: device} do
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
       {:ok, _} = Hardware.create_input(device.id, %{pin: 2, input_type: :button, debounce: 20})
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, inputs} = Hardware.list_inputs(device.id)
       pins = Enum.map(inputs, & &1.pin)
@@ -405,7 +411,7 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
 
     test "deletes input", %{device: device} do
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:ok, _} = Hardware.delete_input(input.id)
 
@@ -414,16 +420,16 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
     end
 
     test "enforces unique pin per device", %{device: device} do
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:error, changeset} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       assert %{device_id: ["has already been taken"]} = errors_on(changeset)
     end
 
     test "enforces unique pin even across different input types", %{device: device} do
-      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+      {:ok, _} = Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       {:error, changeset} =
         Hardware.create_input(device.id, %{pin: 5, input_type: :button, debounce: 20})
@@ -489,7 +495,7 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       %{device: device, input: input}
     end
@@ -602,7 +608,7 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       # Simulate what the handler does
       {:ok, _calibration} =
@@ -623,7 +629,7 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       {:ok, device} = Hardware.create_device(%{name: "Test Device"})
 
       {:ok, input} =
-        Hardware.create_input(device.id, %{pin: 5, input_type: :analog, sensitivity: 5})
+        Hardware.create_input(device.id, %{pin: 5, input_type: :analog})
 
       # Subscribe before starting session
       CalibrationSession.subscribe(input.id)

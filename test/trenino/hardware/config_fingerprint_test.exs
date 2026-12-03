@@ -39,23 +39,57 @@ defmodule Trenino.Hardware.ConfigFingerprintTest do
     refute base == fingerprint([%{display() | i2c_address: 0x71}])
   end
 
-  test "ADC inputs keep their pre-MT6701 fingerprint; an MT6701 address changes it" do
-    adc = %Trenino.Hardware.Input{pin: 14, input_type: :analog, sensitivity: 5, sensor: :adc}
-    term = {[{14, :analog, 5, nil}], [], [], []}
+  test "analog inputs fingerprint their effective filter values" do
+    adc = %Trenino.Hardware.Input{pin: 14, input_type: :analog, sensor: :adc}
+    term = {[{14, :analog, {3, 5}, nil}], [], [], []}
     bytes = :erlang.term_to_binary(term, [:deterministic])
     expected = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
     assert Hardware.config_fingerprint([adc], [], [], []) == expected
 
+    # Not measured is the default level: same fingerprint as storing the defaults.
+    assert Hardware.config_fingerprint([adc], [], [], []) ==
+             Hardware.config_fingerprint(
+               [%{adc | filter_hysteresis: 3, filter_smoothing: 5}],
+               [],
+               [],
+               []
+             )
+
+    refute Hardware.config_fingerprint([adc], [], [], []) ==
+             Hardware.config_fingerprint(
+               [%{adc | filter_hysteresis: 12, filter_smoothing: 6}],
+               [],
+               [],
+               []
+             )
+  end
+
+  test "button inputs carry no filter values" do
+    button = %Trenino.Hardware.Input{pin: 3, input_type: :button, debounce: 20}
+    term = {[{3, :button, nil, 20}], [], [], []}
+    bytes = :erlang.term_to_binary(term, [:deterministic])
+    expected = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+    assert Hardware.config_fingerprint([button], [], [], []) == expected
+  end
+
+  test "an MT6701 address and its filter values change the fingerprint" do
     mt = %Trenino.Hardware.Input{
       pin: 240,
       input_type: :analog,
-      sensitivity: 5,
       sensor: :mt6701,
       i2c_address: 0x06
     }
 
     refute Hardware.config_fingerprint([mt], [], [], []) ==
              Hardware.config_fingerprint([%{mt | i2c_address: 0x46}], [], [], [])
+
+    refute Hardware.config_fingerprint([mt], [], [], []) ==
+             Hardware.config_fingerprint(
+               [%{mt | filter_hysteresis: 1, filter_smoothing: 2}],
+               [],
+               [],
+               []
+             )
   end
 
   test "fingerprint is stable across VMs: term_to_binary is deterministic" do

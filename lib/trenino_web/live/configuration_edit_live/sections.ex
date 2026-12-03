@@ -111,6 +111,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :input_values, :map, required: true
   attr :active_port, :string, default: nil
   attr :unresponsive_pins, :any, default: MapSet.new()
+  attr :throttled_pins, :any, default: MapSet.new()
 
   def inputs_section(assigns) do
     ~H"""
@@ -131,6 +132,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
         input_values={@input_values}
         active_port={@active_port}
         unresponsive_pins={@unresponsive_pins}
+        throttled_pins={@throttled_pins}
       />
     </.config_section>
     """
@@ -140,6 +142,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :input_values, :map, required: true
   attr :active_port, :string, default: nil
   attr :unresponsive_pins, :any, default: MapSet.new()
+  attr :throttled_pins, :any, default: MapSet.new()
 
   defp inputs_table(assigns) do
     ~H"""
@@ -150,7 +153,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
             <th class="text-center">Pin</th>
             <th>Name</th>
             <th>Type</th>
-            <th>Sensitivity</th>
+            <th>Filtering</th>
             <th>Value</th>
             <th class="w-px text-right"><span class="sr-only">Actions</span></th>
           </tr>
@@ -182,23 +185,11 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
                 {Input.angle_sensor(input).name}
               </span>
             </td>
-            <td>
-              <input
-                :if={input.input_type == :analog}
-                id={"input-sensitivity-#{input.id}"}
-                type="number"
-                min="1"
-                max="10"
-                step="1"
-                value={input.sensitivity}
-                aria-label={"Sensitivity (1-10) for input #{input_place(input)}"}
-                phx-blur="update_input_sensitivity"
-                phx-value-id={input.id}
-                class="input input-ghost input-xs w-16 font-mono"
-              />
+            <td class="whitespace-nowrap">
+              <.input_filtering :if={input.input_type == :analog} input={input} />
               <span :if={input.input_type != :analog} class="text-muted" aria-hidden="true">—</span>
             </td>
-            <td class="min-w-24">
+            <td id={"input-value-#{input.id}"} class="min-w-24">
               <span
                 :if={@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin)}
                 id={"input-not-responding-#{input.id}"}
@@ -215,6 +206,18 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
                 input_type={input.input_type}
                 angle_sensor={Input.angle_sensor(input)}
               />
+              <%!-- A line of its own that is always there, so the label neither moves the
+              value nor widens the table when it comes and goes. --%>
+              <div :if={@active_port != nil && input.input_type == :analog} class="h-5 leading-5">
+                <span
+                  :if={MapSet.member?(@throttled_pins, input.pin)}
+                  id={"input-throttled-#{input.id}"}
+                  class="badge badge-soft badge-info badge-xs align-middle"
+                  title="This input sends values faster than the page shows them. The page updates 10 times a second; nothing is lost for the simulator."
+                >
+                  Throttled
+                </span>
+              </div>
             </td>
             <td>
               <.row_actions id={"input-actions-#{input.id}"} name={input_name(input)}>
@@ -238,6 +241,27 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
         </tbody>
       </table>
     </div>
+    """
+  end
+
+  attr :input, Input, required: true
+
+  # Read-only: calibration measures the noise and chooses the filter (firmware 3.5.0).
+  defp input_filtering(assigns) do
+    assigns = assign(assigns, :filtering, Input.filtering_summary(assigns.input))
+
+    ~H"""
+    <span
+      :if={@filtering.measured}
+      id={"input-filtering-#{@input.id}"}
+      class="text-xs tabular-nums"
+      title={@filtering.level && "Filter level #{@filtering.level} of 10"}
+    >
+      {@filtering.label}<span :if={@filtering.noise} class="text-muted"> · noise ±{@filtering.noise}</span>
+    </span>
+    <span :if={!@filtering.measured} id={"input-filtering-#{@input.id}"} class="text-xs text-muted">
+      Default · calibrate to measure
+    </span>
     """
   end
 
@@ -352,11 +376,15 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
     </span>
     <span :if={@active && is_nil(@raw_value)} class="text-muted">&mdash;</span>
     <span :if={@active && !is_nil(@raw_value)} class="font-mono tabular-nums">
-      <span class="text-muted text-xs" title={"Raw #{@raw_value}"}>
-        {AngleSensor.format_degrees(@angle_sensor, @raw_value)}
+      <%!-- One line at a fixed width: neither the row nor the column changes as the
+      knob turns. --%>
+      <span class="inline-block min-w-24 whitespace-nowrap">
+        <span class="text-muted text-xs" title={"Raw #{@raw_value}"}>
+          {AngleSensor.format_degrees(@angle_sensor, @raw_value)}
+        </span>
+        <span :if={@percent} class="text-muted text-xs">/</span>
+        <span :if={@percent}>{@percent}%</span>
       </span>
-      <span :if={@percent} class="text-muted text-xs">/</span>
-      <span :if={@percent}>{@percent}%</span>
       <span :if={is_nil(@calibration)} class="text-muted text-xs ml-1">
         (uncalibrated)
       </span>
