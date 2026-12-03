@@ -131,6 +131,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
      |> assign(:output_states, %{})
      |> assign(:applying, false)
      |> assign(:calibrating_input, nil)
+     |> assign(:calibration_session, nil)
      |> assign(:calibration_session_state, nil)
      |> assign(:show_apply_modal, false)
      |> assign(:show_delete_modal, false)
@@ -181,6 +182,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
          |> assign(:output_states, %{})
          |> assign(:applying, false)
          |> assign(:calibrating_input, nil)
+         |> assign(:calibration_session, nil)
          |> assign(:calibration_session_state, nil)
          |> assign(:show_apply_modal, false)
          |> assign(:show_delete_modal, false)
@@ -637,8 +639,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
     input = Enum.find(socket.assigns.inputs, &(&1.id == String.to_integer(id)))
 
     if input && socket.assigns.active_port do
-      Session.subscribe(input.id)
-      {:noreply, assign(socket, :calibrating_input, input)}
+      {:noreply, start_calibration(close_calibration(socket), input)}
     else
       {:noreply, put_flash(socket, :error, "Apply configuration to a device before calibrating")}
     end
@@ -918,6 +919,39 @@ defmodule TreninoWeb.ConfigurationEditLive do
     "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
   end
 
+  # This LiveView owns the session: it subscribes once, starts it (the session stops when
+  # this process exits) and only listens to events of that session.
+  defp start_calibration(socket, %Input{} = input) do
+    Session.subscribe(input.id)
+
+    case Hardware.start_calibration_session(input, socket.assigns.active_port) do
+      {:ok, pid} ->
+        socket
+        |> assign(:calibrating_input, input)
+        |> assign(:calibration_session, pid)
+        |> assign(:calibration_session_state, Session.get_public_state(pid))
+
+      {:error, reason} ->
+        Session.unsubscribe(input.id)
+        put_flash(socket, :error, calibration_start_failure_message(reason))
+    end
+  end
+
+  defp close_calibration(%{assigns: %{calibrating_input: nil}} = socket), do: socket
+
+  defp close_calibration(socket) do
+    if pid = socket.assigns.calibration_session, do: Session.cancel(pid)
+    Session.unsubscribe(socket.assigns.calibrating_input.id)
+
+    socket
+    |> assign(:calibrating_input, nil)
+    |> assign(:calibration_session, nil)
+    |> assign(:calibration_session_state, nil)
+  end
+
+  defp current_session?(socket, session),
+    do: session != nil and session == socket.assigns.calibration_session
+
   # A calibration that chose new filter values sends them to the controller right away,
   # when it runs firmware that uses them. If that can't start, the page shows the usual
   # "apply needed" state.
@@ -952,21 +986,37 @@ defmodule TreninoWeb.ConfigurationEditLive do
     do: put_flash(socket, :info, "Calibration saved")
 
   # A noise check chose the filtering: the wizard stays open on its result step until
-  # Done. Without one (older firmware) it closes, as it always has.
-  defp show_calibration_result(
-         %{assigns: %{calibrating_input: %Input{}}} = socket,
-         %Calibration{filter_level: level} = calibration
-       )
+  # Done. Without one (older firmware) it closes, as it always has. Either way the
+  # session is over, so a repeated result is ignored.
+  defp show_calibration_result(socket, %Calibration{filter_level: level} = calibration)
        when is_integer(level) do
     state =
       (socket.assigns.calibration_session_state || %{})
       |> Map.merge(%{current_step: :complete, result: {:ok, calibration}, can_advance: false})
 
-    assign(socket, :calibration_session_state, state)
+    socket
+    |> assign(:calibration_session, nil)
+    |> assign(:calibration_session_state, state)
   end
 
-  defp show_calibration_result(socket, _calibration),
-    do: assign(socket, :calibrating_input, nil)
+  defp show_calibration_result(socket, _calibration), do: close_calibration(socket)
+
+  defp handle_calibration_result(socket, {:ok, %Calibration{} = calibration}) do
+    {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
+    before = socket.assigns.calibrating_input
+    after_input = Enum.find(inputs, &(&1.id == before.id))
+
+    socket
+    |> assign(:inputs, inputs)
+    |> show_calibration_result(calibration)
+    |> after_calibration(before, after_input)
+  end
+
+  defp handle_calibration_result(socket, {:error, reason}) do
+    socket
+    |> close_calibration()
+    |> put_flash(:error, calibration_failure_message(reason))
+  end
 
   defp calibration_failure_message(:range_too_small),
     do:
@@ -975,6 +1025,9 @@ defmodule TreninoWeb.ConfigurationEditLive do
   defp calibration_failure_message(:range_too_large),
     do:
       "The sensor turned almost a full circle, so the two ends can't be told apart. Check that the lever stops at both ends, then calibrate again."
+
+  defp calibration_failure_message(:superseded),
+    do: "Calibration of this input was started again in another window, so this one stopped."
 
   defp calibration_failure_message(reason) do
     Logger.error("Calibration failed: #{inspect(reason)}")
@@ -1033,45 +1086,23 @@ defmodule TreninoWeb.ConfigurationEditLive do
   # PubSub Event Handlers
 
   @impl true
-  def handle_info({:calibration_result, {:ok, calibration}}, socket) do
-    {:ok, inputs} = Hardware.list_inputs(socket.assigns.device.id)
-    before = socket.assigns.calibrating_input
-
-    socket =
-      socket
-      |> assign(:inputs, inputs)
-      |> show_calibration_result(calibration)
-
-    after_input = before && Enum.find(inputs, &(&1.id == before.id))
-
-    {:noreply, after_calibration(socket, before, after_input)}
-  end
-
-  @impl true
-  def handle_info({:calibration_result, {:error, reason}}, socket) do
-    {:noreply,
-     socket
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:error, calibration_failure_message(reason))}
+  def handle_info({:calibration_result, session, result}, socket) do
+    if current_session?(socket, session),
+      do: {:noreply, handle_calibration_result(socket, result)},
+      else: {:noreply, socket}
   end
 
   @impl true
   def handle_info(:calibration_cancelled, socket) do
-    {:noreply, assign(socket, :calibrating_input, nil)}
+    {:noreply, close_calibration(socket)}
   end
 
   @impl true
-  def handle_info({:calibration_error, reason}, socket) do
-    {:noreply,
-     socket
-     |> assign(:calibrating_input, nil)
-     |> put_flash(:error, calibration_start_failure_message(reason))}
-  end
-
-  @impl true
-  def handle_info({event, state}, socket)
+  def handle_info({event, %{session: session} = state}, socket)
       when event in [:session_started, :step_changed, :sample_collected] do
-    {:noreply, assign(socket, :calibration_session_state, state)}
+    if current_session?(socket, session),
+      do: {:noreply, assign(socket, :calibration_session_state, state)},
+      else: {:noreply, socket}
   end
 
   @impl true
@@ -1432,7 +1463,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
       module={TreninoWeb.CalibrationWizard}
       id="calibration-wizard"
       input={@calibrating_input}
-      port={@active_port}
+      session_pid={@calibration_session}
       session_state={@calibration_session_state}
     />
 

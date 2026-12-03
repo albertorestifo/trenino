@@ -15,11 +15,16 @@ defmodule TreninoWeb.CalibrationWizard do
 
   ## Usage
 
+  The parent starts the session (`Hardware.start_calibration_session/3`), subscribes to
+  its events, and passes the session and its latest public state in. On Cancel or Done
+  the wizard sends `:calibration_cancelled` to the parent.
+
       <.live_component
         module={TreninoWeb.CalibrationWizard}
         id="calibration-wizard"
         input={@calibrating_input}
-        port={@port}
+        session_pid={@calibration_session}
+        session_state={@calibration_session_state}
       />
   """
 
@@ -35,50 +40,13 @@ defmodule TreninoWeb.CalibrationWizard do
   alias Trenino.Hardware.Input.Calibration
 
   @impl true
-  def mount(socket) do
-    {:ok,
-     socket
-     |> assign(:session_pid, nil)
-     |> assign(:session_state, nil)}
-  end
-
-  @impl true
-  def update(%{input: input, port: port} = assigns, socket) do
-    socket = assign(socket, assigns)
-
-    # Update session_state if passed from parent
-    socket =
-      if Map.has_key?(assigns, :session_state) and assigns.session_state do
-        assign(socket, :session_state, assigns.session_state)
-      else
-        socket
-      end
-
-    # Start session if we don't have one yet
-    if is_nil(socket.assigns.session_pid) do
-      Session.subscribe(input.id)
-
-      case Hardware.start_calibration_session(input, port) do
-        {:ok, pid} ->
-          state = Session.get_public_state(pid)
-
-          {:ok,
-           socket
-           |> assign(:session_pid, pid)
-           |> assign(:session_state, state)}
-
-        {:error, reason} ->
-          send(self(), {:calibration_error, reason})
-          {:ok, socket}
-      end
-    else
-      {:ok, socket}
-    end
+  def update(assigns, socket) do
+    {:ok, assign(socket, assigns)}
   end
 
   @impl true
   def handle_event("advance_step", _params, socket) do
-    case Session.advance_step(socket.assigns.session_pid) do
+    case advance(socket.assigns[:session_pid]) do
       :ok ->
         {:noreply, socket}
 
@@ -108,12 +76,9 @@ defmodule TreninoWeb.CalibrationWizard do
     end
   end
 
+  # The parent owns the session: it cancels it and closes the wizard.
   @impl true
   def handle_event("cancel", _params, socket) do
-    if socket.assigns.session_pid do
-      Session.cancel(socket.assigns.session_pid)
-    end
-
     send(self(), :calibration_cancelled)
     {:noreply, socket}
   end
@@ -121,7 +86,7 @@ defmodule TreninoWeb.CalibrationWizard do
   @impl true
   def render(assigns) do
     ~H"""
-    <div class="fixed inset-0 z-50 flex items-center justify-center">
+    <div id="calibration-wizard" class="fixed inset-0 z-50 flex items-center justify-center">
       <div class="absolute inset-0 bg-black/50" phx-click="cancel" phx-target={@myself} />
       <div class="relative bg-base-200 rounded-xl shadow-xl w-full max-w-lg mx-4 p-6">
         <.wizard_header input={@input} target={@myself} />
@@ -260,6 +225,18 @@ defmodule TreninoWeb.CalibrationWizard do
         myself={@myself}
       />
 
+      <div
+        :if={Map.get(@session_state, :stalled, false)}
+        id="calibration-stalled"
+        class="alert alert-soft alert-warning"
+        role="status"
+      >
+        <.icon name="hero-exclamation-triangle" class="w-5 h-5 shrink-0" />
+        <span>
+          No data from the controller. Apply the configuration to the controller and check its cable.
+        </span>
+      </div>
+
       <.live_reading
         :if={
           @session_state.current_step in [
@@ -335,7 +312,7 @@ defmodule TreninoWeb.CalibrationWizard do
         role="status"
       >
         <.icon name="hero-exclamation-triangle" class="w-5 h-5" />
-        <span>The lever moved, measuring again</span>
+        <span>The lever moved or was touched, measuring again</span>
       </div>
       <div class="bg-base-100 rounded-lg p-4 space-y-2">
         <progress
@@ -486,16 +463,6 @@ defmodule TreninoWeb.CalibrationWizard do
           </button>
         </div>
       </div>
-
-      <div :if={match?({:error, _}, @state.result)} class="space-y-4">
-        <div class="w-16 h-16 mx-auto rounded-full bg-error/10 flex items-center justify-center">
-          <.icon name="hero-exclamation-circle" class="w-8 h-8 text-error" />
-        </div>
-        <h3 class="text-xl font-semibold">Calibration Failed</h3>
-        <p class="text-muted">
-          {error_message(@state.result)}
-        </p>
-      </div>
     </div>
     """
   end
@@ -626,6 +593,8 @@ defmodule TreninoWeb.CalibrationWizard do
 
   defp hold_required(state), do: Map.get(state, :hold_required, 10)
 
+  # The result step only follows a saved calibration: a failure closes the wizard and
+  # the page shows why.
   # What the result step says about the filtering a noise check chose, or nil.
   defp filtering_result({:ok, %Calibration{filter_level: level} = calibration})
        when is_integer(level) do
@@ -639,24 +608,12 @@ defmodule TreninoWeb.CalibrationWizard do
 
   defp filtering_result(_result), do: nil
 
-  @doc "Human-readable text for a failed calibration result."
-  @spec error_message({:error, term()}) :: String.t()
-  def error_message({:error, :range_too_small}),
-    do: "The lever moved less than 5°. Check that the magnet turns with the shaft."
-
-  def error_message({:error, :range_too_large}),
-    do: "The sensor turned almost a full circle, so the two ends can't be told apart."
-
-  def error_message({:error, reason}) when is_atom(reason) do
-    summary =
-      reason
-      |> Atom.to_string()
-      |> String.replace("_", " ")
-      |> String.capitalize()
-
-    summary <> ". Cancel and start the calibration again."
+  defp advance(pid) when is_pid(pid) do
+    Session.advance_step(pid)
+  catch
+    # The session ended under us (its result is on the way).
+    :exit, _ -> {:error, :session_ended}
   end
 
-  def error_message({:error, _reason}),
-    do: "Calibration failed. Cancel and start the calibration again."
+  defp advance(_pid), do: {:error, :session_ended}
 end

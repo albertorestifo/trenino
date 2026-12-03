@@ -22,7 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - The **Sensitivity** setting of analog inputs, from the add-input form, the inputs table
   and the configuration sent to the controller. It had no practical effect. Every
-  configuration shows that it needs applying once after the update.
+  configuration with analog inputs shows that it needs applying once after the update.
 
 ### Fixed
 

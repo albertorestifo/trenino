@@ -412,7 +412,7 @@ defmodule TreninoWeb.CalibrationWizardTest do
       Session.advance_step(pid)
 
       # Should receive calibration result
-      assert_receive {:calibration_result, {:ok, calibration}}, 1000
+      assert_receive {:calibration_result, _session, {:ok, calibration}}, 1000
       assert calibration.input_id == input.id
       # min_value uses min(samples) for conservative boundary: min([10, 11, 12, ...]) = 10
       assert calibration.min_value == 10

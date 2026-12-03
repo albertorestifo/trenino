@@ -85,9 +85,6 @@ defmodule Trenino.Serial.Protocol.Configure do
   # The byte sent where firmware older than 3.5.0 expects a sensitivity (1-10).
   @legacy_sensitivity 5
 
-  defguardp valid_filter(hysteresis, smoothing)
-            when hysteresis in 1..64 and smoothing in 0..6
-
   # Encode - Analog (input_type = 0x00)
   @impl Message
   def encode(%__MODULE__{input_type: :empty, config_id: id, total_parts: 0, part_number: 0})
@@ -119,7 +116,7 @@ defmodule Trenino.Serial.Protocol.Configure do
         hysteresis: hysteresis,
         smoothing: smoothing
       })
-      when pin in 0..255 and valid_filter(hysteresis, smoothing) do
+      when pin in 0..255 and hysteresis in 1..64 and smoothing in 0..6 do
     {:ok,
      <<0x02, config_id::little-32-unsigned, total_parts::8-unsigned, part_number::8-unsigned,
        0x00::8-unsigned, pin::8-unsigned, hysteresis::8-unsigned, smoothing::8-unsigned>>}
@@ -226,7 +223,7 @@ defmodule Trenino.Serial.Protocol.Configure do
         hysteresis: hysteresis,
         smoothing: smoothing
       })
-      when i2c_address in 0..0x7F and pin in 0..255 and valid_filter(hysteresis, smoothing) do
+      when i2c_address in 0..0x7F and pin in 0..255 and hysteresis in 1..64 and smoothing in 0..6 do
     {:ok,
      <<0x02, config_id::little-32-unsigned, total_parts::8-unsigned, part_number::8-unsigned,
        0x08, i2c_address::8, pin::8, hysteresis::8, smoothing::8>>}

@@ -7,6 +7,9 @@ defmodule Trenino.Repo.Migrations.ReplaceSensitivityWithAnalogFilter do
   firmware 3.5.0 or newer; `nil` means the defaults (hysteresis 3, smoothing 5). The
   calibration keeps the measured noise and the chosen filter level. Existing
   calibrations stay valid.
+
+  `down` cannot restore the old values: it resets the sensitivity of every analog input
+  to 5 and drops the measured filter values.
   """
   use Ecto.Migration
 

@@ -53,8 +53,12 @@ defmodule Trenino.Hardware.Calibration.Session do
   - `{:session_started, public_state}` - Session began
   - `{:step_changed, public_state}` - Advanced to next step
   - `{:sample_collected, public_state}` - Sample was collected
-  - `{:calibration_result, {:ok, calibration}}` - Success
-  - `{:calibration_result, {:error, reason}}` - Failure
+  - `{:calibration_result, session_pid, {:ok, calibration}}` - Success
+  - `{:calibration_result, session_pid, {:error, reason}}` - Failure (`:superseded` when a
+    new session for the same input replaced this one)
+
+  Every public state carries `session: pid`, so a listener can ignore events of a
+  session it did not start.
   """
 
   # Temporary: a session that ended (saved, failed or cancelled) must not be restarted.
@@ -65,6 +69,7 @@ defmodule Trenino.Hardware.Calibration.Session do
   alias Trenino.Hardware.AnalogFilter.Measurement
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Calibration.Analyzer
+  alias Trenino.Hardware.Calibration.Analyzer.Analysis
   alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias Trenino.Serial.Protocol.SetRawStream
@@ -78,10 +83,22 @@ defmodule Trenino.Hardware.Calibration.Session do
 
   # Raw stream mode
   @raw_renew_ms 2_000
+  # The first renew comes soon after the start, in case the "stream off" of a session that
+  # stopped just before landed after this session's "stream on".
+  @raw_first_renew_ms 250
   @noise_ticks 500
-  @raw_hold_samples 50
+  # A hold needs the whole median window: 125 ticks, 500 ms at rest.
+  @raw_hold_samples 125
   @raw_end_samples 125
   @broadcast_interval_ms 50
+  # Captures rejected as moved or disturbed before the next one is accepted as it is (a
+  # truly spiky input should end up heavily filtered, not loop forever).
+  @max_noise_rejections 3
+  # No raw sample for this long while one is expected: the wizard says so.
+  @stall_ms 3_000
+  @stall_check_ms 500
+  @stall_steps [:ready, :measuring_noise, :collecting_min, :collecting_max]
+  @registry Trenino.Registry
   # Sweep samples are kept only when the value moved more than this many counts, as the
   # filtered reports of older firmware did, so direction and rollover detection see
   # movement rather than tick-to-tick noise.
@@ -106,6 +123,7 @@ defmodule Trenino.Hardware.Calibration.Session do
 
     @type t :: %__MODULE__{
             input_id: integer(),
+            owner_ref: reference() | nil,
             port: String.t(),
             pin: integer(),
             max_hardware_value: integer(),
@@ -125,12 +143,18 @@ defmodule Trenino.Hardware.Calibration.Session do
             max_samples: [held()],
             max_count: non_neg_integer(),
             last_broadcast_at: integer() | nil,
+            last_broadcast_value: integer() | nil,
             broadcast_timer: reference() | nil,
+            stall_ms: non_neg_integer(),
+            last_sample_at: integer() | nil,
+            started_at: integer() | nil,
+            stalled: boolean(),
             result: {:ok, Calibration.t()} | {:error, term()} | nil
           }
 
     defstruct [
       :input_id,
+      :owner_ref,
       :port,
       :pin,
       :max_hardware_value,
@@ -150,13 +174,19 @@ defmodule Trenino.Hardware.Calibration.Session do
       max_samples: [],
       max_count: 0,
       last_broadcast_at: nil,
+      last_broadcast_value: nil,
       broadcast_timer: nil,
+      stall_ms: 3_000,
+      last_sample_at: nil,
+      started_at: nil,
+      stalled: false,
       result: nil
     ]
   end
 
   @typedoc "What the wizard shows; see `build_public_state/1`."
   @type public_state :: %{
+          session: pid(),
           input_id: integer(),
           pin: integer(),
           circular: boolean(),
@@ -174,6 +204,7 @@ defmodule Trenino.Hardware.Calibration.Session do
           max_sample_count: non_neg_integer(),
           max_unique_count: non_neg_integer(),
           can_advance: boolean(),
+          stalled: boolean(),
           result: {:ok, Calibration.t()} | {:error, term()} | nil
         }
 
@@ -191,6 +222,14 @@ defmodule Trenino.Hardware.Calibration.Session do
     * `:circular` - Optional. Calibrate as a circular angle sensor (default: false).
     * `:raw_stream` - Optional. Use the raw stream and measure the noise (firmware 3.5.0,
       default: false).
+    * `:owner` - Optional. The process the session belongs to (the LiveView showing the
+      wizard): the session stops when it exits.
+    * `:stall_ms` - Optional. Raw stream mode: how long without a sample before the
+      public state says `stalled` (default: #{@stall_ms}).
+
+  One session runs per input: it registers under the input, and a second one for the
+  same input refuses to start (`Hardware.start_calibration_session/3` stops the old one
+  first).
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -240,6 +279,23 @@ defmodule Trenino.Hardware.Calibration.Session do
     Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@calibration_topic}:#{input_id}")
   end
 
+  @doc "Stop receiving calibration events for an input."
+  @spec unsubscribe(integer()) :: :ok
+  def unsubscribe(input_id) do
+    Phoenix.PubSub.unsubscribe(Trenino.PubSub, "#{@calibration_topic}:#{input_id}")
+  end
+
+  @doc "The running session of an input, if any."
+  @spec whereis(integer()) :: pid() | nil
+  def whereis(input_id) do
+    # The Registry drops a dead session's entry asynchronously, so a lookup can still
+    # see it for a moment.
+    case Registry.lookup(@registry, {__MODULE__, input_id}) do
+      [{pid, _}] -> if Process.alive?(pid), do: pid
+      [] -> nil
+    end
+  end
+
   # Server callbacks
 
   @impl true
@@ -251,6 +307,23 @@ defmodule Trenino.Hardware.Calibration.Session do
     circular = Keyword.get(opts, :circular, false)
     raw_stream = Keyword.get(opts, :raw_stream, false)
 
+    case Registry.register(@registry, {__MODULE__, input_id}, nil) do
+      {:ok, _} -> start(opts, input_id, port, pin, max_hardware_value, circular, raw_stream)
+      {:error, {:already_registered, pid}} -> {:stop, {:already_started, pid}}
+    end
+  end
+
+  defp start(opts, input_id, port, pin, max_hardware_value, circular, raw_stream) do
+    # terminate/2 turns the raw stream off and reports a replaced session, also when the
+    # supervisor stops it.
+    Process.flag(:trap_exit, true)
+
+    owner_ref =
+      case Keyword.get(opts, :owner) do
+        pid when is_pid(pid) -> Process.monitor(pid)
+        nil -> nil
+      end
+
     Logger.debug(
       "Calibration session starting for input #{input_id}, port #{port}, pin #{pin}" <>
         if(raw_stream, do: " (raw stream)", else: "")
@@ -258,19 +331,21 @@ defmodule Trenino.Hardware.Calibration.Session do
 
     state = %State{
       input_id: input_id,
+      owner_ref: owner_ref,
       port: port,
       pin: pin,
       max_hardware_value: max_hardware_value,
       circular: circular,
-      raw_stream: raw_stream
+      raw_stream: raw_stream,
+      stall_ms: Keyword.get(opts, :stall_ms, @stall_ms),
+      started_at: now_ms()
     }
 
     if raw_stream do
-      # terminate/2 turns the stream off, also when the supervisor stops the session.
-      Process.flag(:trap_exit, true)
       Hardware.subscribe_raw_samples(port)
       set_raw_stream(state, true)
-      Process.send_after(self(), :renew_raw_stream, @raw_renew_ms)
+      Process.send_after(self(), :renew_raw_stream, @raw_first_renew_ms)
+      Process.send_after(self(), :check_stall, @stall_check_ms)
     else
       Hardware.subscribe_input_values(port)
     end
@@ -338,12 +413,42 @@ defmodule Trenino.Hardware.Calibration.Session do
 
   @impl true
   def handle_info({:raw_sample, _port, pin, value}, %State{pin: pin, raw_stream: true} = state) do
-    {:noreply, state |> collect_raw_sample(value) |> throttled_broadcast()}
+    was_stalled = state.stalled
+    state = %{state | last_sample_at: now_ms(), stalled: false}
+    step = state.current_step
+    state = collect_raw_sample(state, value)
+
+    state =
+      cond do
+        was_stalled -> broadcast_now(state, :sample_collected)
+        # At rest in :ready only a changed reading is worth a broadcast.
+        step == :ready and not ready_value_changed?(state) -> state
+        true -> throttled_broadcast(state)
+      end
+
+    {:noreply, state}
   end
 
   @impl true
   def handle_info({:raw_sample, _port, _pin, _value}, %State{} = state) do
     {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(:check_stall, %State{} = state) do
+    Process.send_after(self(), :check_stall, @stall_check_ms)
+    stalled = stalled?(state)
+
+    if stalled != state.stalled,
+      do: {:noreply, broadcast_now(%{state | stalled: stalled}, :sample_collected)},
+      else: {:noreply, state}
+  end
+
+  # The process that showed the wizard is gone (page closed, reloaded or crashed).
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{owner_ref: ref} = state) do
+    Logger.debug("Calibration session for input #{state.input_id} stopped: its owner exited")
+    {:stop, :normal, state}
   end
 
   @impl true
@@ -380,12 +485,17 @@ defmodule Trenino.Hardware.Calibration.Session do
   end
 
   @impl true
-  def terminate(_reason, %State{raw_stream: true} = state) do
-    set_raw_stream(state, false)
+  def terminate(reason, %State{} = state) do
+    if state.raw_stream, do: set_raw_stream(state, false)
+
+    # Stopped by the supervisor before a result, usually because a new session for the
+    # same input replaced it: tell the wizard that showed this one.
+    if reason == :shutdown and state.result == nil do
+      broadcast_result(state, {:error, :superseded})
+    end
+
     :ok
   end
-
-  def terminate(_reason, %State{}), do: :ok
 
   # Private helpers
 
@@ -429,8 +539,10 @@ defmodule Trenino.Hardware.Calibration.Session do
       |> Enum.reverse()
       |> AnalogFilter.unwrap(if(state.circular, do: state.max_hardware_value + 1, else: 0))
 
-    if AnalogFilter.moved?(capture) do
-      Logger.debug("Noise check for input #{state.input_id}: the lever moved, measuring again")
+    if rejected_capture?(capture) and state.noise_attempt <= @max_noise_rejections do
+      Logger.debug(
+        "Noise check for input #{state.input_id}: the lever moved or was touched, measuring again"
+      )
 
       broadcast_now(
         %{state | noise_samples: [], noise_count: 0, noise_attempt: state.noise_attempt + 1},
@@ -451,6 +563,21 @@ defmodule Trenino.Hardware.Calibration.Session do
       )
     end
   end
+
+  # A lever that moved, or that was bumped (or a single spike), measures the disturbance
+  # rather than the noise.
+  defp rejected_capture?(capture),
+    do: AnalogFilter.moved?(capture) or AnalogFilter.disturbed?(capture)
+
+  defp ready_value_changed?(%State{last_broadcast_value: nil}), do: true
+
+  defp ready_value_changed?(%State{current_value: value, last_broadcast_value: last}),
+    do: abs(value - last) > @raw_sweep_dead_zone
+
+  defp stalled?(%State{current_step: step} = state) when step in @stall_steps,
+    do: now_ms() - (state.last_sample_at || state.started_at) >= state.stall_ms
+
+  defp stalled?(%State{}), do: false
 
   defp store_raw_sample(%State{current_step: :collecting_min} = state, value) do
     %{
@@ -496,7 +623,13 @@ defmodule Trenino.Hardware.Calibration.Session do
   defp broadcast_now(%State{} = state, event) do
     if state.broadcast_timer, do: Process.cancel_timer(state.broadcast_timer)
     broadcast_event(state, event)
-    %{state | last_broadcast_at: now_ms(), broadcast_timer: nil}
+
+    %{
+      state
+      | last_broadcast_at: now_ms(),
+        last_broadcast_value: state.current_value,
+        broadcast_timer: nil
+    }
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
@@ -597,7 +730,7 @@ defmodule Trenino.Hardware.Calibration.Session do
     {:error, :invalid_step}
   end
 
-  # With the raw stream a hold is 50 ticks (200 ms) of samples.
+  # With the raw stream a hold is the whole median window: 125 ticks (500 ms).
   defp valid_samples?(%State{raw_stream: true}, _samples, count), do: count >= @raw_hold_samples
 
   # A held angle sensor may send one reading in 2 s; one fresh reading shows it is there.
@@ -623,10 +756,6 @@ defmodule Trenino.Hardware.Calibration.Session do
     fine = AnalogFilter.fine(noise.hysteresis)
     n = state.max_hardware_value + 1
 
-    # Both lists hold the last 125 samples, newest first.
-    min_end = AnalogFilter.median(state.min_samples)
-    max_end = AnalogFilter.median(state.max_samples)
-
     noise_attrs = %{
       noise_sigma: noise.sigma,
       noise_peak_to_peak: noise.peak_to_peak,
@@ -637,14 +766,25 @@ defmodule Trenino.Hardware.Calibration.Session do
 
     result =
       if state.circular do
+        # Both lists hold the last 125 unwrapped positions, newest first.
+        min_end = AnalogFilter.median(state.min_samples)
+        max_end = AnalogFilter.median(state.max_samples)
         {min_pos, max_pos} = pull_inward(min_end, max_end, fine)
 
         with {:ok, attrs} <- Analyzer.circular_calibration([min_pos], [max_pos], n) do
           {:ok, Map.merge(attrs, %{circular: true})}
         end
       else
-        {:ok, analysis} =
+        {:ok, sweep} =
           Analyzer.analyze_sweep(Enum.reverse(state.sweep_samples), state.max_hardware_value)
+
+        {min_end, max_end, analysis} =
+          linear_analysis(
+            hold_end(state.min_samples, n),
+            hold_end(state.max_samples, n),
+            sweep,
+            n
+          )
 
         {:ok, linear_ends(min_end, max_end, analysis, fine, n)}
       end
@@ -691,8 +831,52 @@ defmodule Trenino.Hardware.Calibration.Session do
     Hardware.save_calibration(state.input_id, attrs)
   end
 
-  # A linear (ADC) calibration from the two medians: direction and rollover from the
-  # sweep as before, then both ends pulled inward on one unwrapped scale.
+  # The end of an ADC hold: the median of its last 125 samples. A hold that flickers across
+  # the 1023/0 wrap (a spread over half the range) is unwrapped around its first sample
+  # first, and is marked as sitting on the wrap.
+  defp hold_end(samples_newest_first, n) do
+    samples = Enum.reverse(samples_newest_first)
+    {lo, hi} = Enum.min_max(samples)
+
+    if hi - lo > div(n, 2) do
+      [first | _] = samples
+      unwrapped = Enum.map(samples, &(first + AngleSensor.shortest_delta(first, &1, n)))
+      {:on_wrap, Integer.mod(AnalogFilter.median(unwrapped), n)}
+    else
+      {:inside, AnalogFilter.median(samples)}
+    end
+  end
+
+  # Direction and rollover of an ADC calibration in raw stream mode.
+  #
+  # - An end on the wrap means the travel only touches the wrap there: no rollover, and
+  #   that end is the edge of the range on the side of the other end.
+  # - Otherwise a rollover the sweep saw is kept, with its direction (as before).
+  # - Otherwise the direction comes from the two ends, which a sweep that went there
+  #   and back cannot confuse.
+  defp linear_analysis({:on_wrap, _min_end}, {:inside, max_end}, _sweep, n),
+    do: no_rollover(edge_towards(max_end, n), max_end)
+
+  defp linear_analysis({:inside, min_end}, {:on_wrap, _max_end}, _sweep, n),
+    do: no_rollover(min_end, edge_towards(min_end, n))
+
+  defp linear_analysis({_, min_end}, {_, max_end}, %Analysis{rollover: true} = sweep, _n),
+    do: {min_end, max_end, sweep}
+
+  defp linear_analysis({_, min_end}, {_, max_end}, %Analysis{}, _n),
+    do: no_rollover(min_end, max_end)
+
+  defp no_rollover(min_end, max_end),
+    do: {min_end, max_end, %Analysis{inverted: max_end < min_end, rollover: false}}
+
+  # Where an end on the wrap lies for a travel that does not cross it: 0 when the other
+  # end is in the lower half of the range, the top of the range otherwise. Both ends on
+  # the wrap keep their medians.
+  defp edge_towards(other, n) when other < div(n, 2), do: 0
+  defp edge_towards(_other, n), do: n - 1
+
+  # A linear (ADC) calibration from the two ends and their analysis, with both ends
+  # pulled inward on one unwrapped scale.
   defp linear_ends(min_end, max_end, analysis, fine, n) do
     max_unwrapped =
       case analysis do
@@ -733,12 +917,13 @@ defmodule Trenino.Hardware.Calibration.Session do
     Phoenix.PubSub.broadcast(
       Trenino.PubSub,
       "#{@calibration_topic}:#{state.input_id}",
-      {:calibration_result, result}
+      {:calibration_result, self(), result}
     )
   end
 
   defp build_public_state(%State{} = state) do
     %{
+      session: self(),
       input_id: state.input_id,
       pin: state.pin,
       circular: state.circular,
@@ -756,6 +941,7 @@ defmodule Trenino.Hardware.Calibration.Session do
       max_sample_count: state.max_count,
       max_unique_count: unique_count(state, state.max_samples),
       can_advance: can_advance?(state),
+      stalled: state.stalled,
       result: state.result
     }
   end

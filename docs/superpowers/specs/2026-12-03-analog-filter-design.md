@@ -110,7 +110,9 @@ so a controller keeps working after the firmware update without re-applying. Old
 are invalidated as today.
 
 `InputValue` for analog inputs keeps its layout. The keep-alive is now 2 s by tick count
-and repeats the last sent value.
+and repeats the last sent value. Ticks stretch when the main loop is slower than 4 ms, so
+the keep-alive is also bounded at 2.5 s of wall-clock time. The EEPROM magic is written
+last, so an interrupted store reads as no configuration.
 
 ## App
 
@@ -161,20 +163,44 @@ off in `terminate`) and takes **all** its samples from `RawSample`:
 
 1. `:ready`
 2. `:measuring_noise` (new). Collect 500 ticks (2 s). Unwrap circular captures first.
-   - Moved? `sigma = 1.4826 * MAD`; if the medians of the first and last 100 ticks differ
-     by more than `max(3, 3 * sigma)` counts, discard and capture again
-     (`noise_attempt` counter in the public state; the UI says the lever moved).
+   - Moved? The step sigma is `1.4826 * median(|x[i+1] - x[i]|) / sqrt(2)` (a move in
+     the middle of the capture barely changes it); if the medians of the first and last
+     100 ticks differ by more than `max(3, 3 * step sigma)` counts, the lever moved.
+   - Disturbed? With `sigma = max(1.4826 * MAD of the capture, step sigma)`, the capture
+     is disturbed when its peak-to-peak spread exceeds `max(6, 8 * sigma)` counts: a bump
+     that returned, or a single spike. Gaussian noise spans about 6 sigma in 500 ticks.
+   - A moved or disturbed capture is discarded and captured again (`noise_attempt`
+     counter in the public state; the UI says "The lever moved or was touched, measuring
+     again"). After 3 rejected captures the next one is accepted as it is, so a truly
+     spiky input ends up heavily filtered with the wiring warning instead of looping.
    - Else `choose_level/1`, keep sigma, peak-to-peak, level, saturated, and advance by
      itself to `:collecting_min`.
-3. `:collecting_min`, `:sweeping`, `:collecting_max` as today, but a hold is valid with 50
-   raw samples (no "3 distinct values" rule), and each end is the median of the last 125
-   samples (500 ms) before Next. Direction and rollover detection stay as they are.
+3. `:collecting_min`, `:sweeping`, `:collecting_max` as today, but a hold is valid with
+   125 raw samples (the whole 500 ms median window; no "3 distinct values" rule), and
+   each end is the median of the last 125 samples before Next. An ADC hold whose spread
+   exceeds half the range sits on the 1023/0 wrap: its median is taken on values
+   unwrapped around its first sample, and the travel then does not cross the wrap (that
+   end becomes 0 or 1023, on the side of the other end). Otherwise rollover comes from
+   the sweep as today; without rollover the direction comes from the two ends
+   (`max end < min end` is inverted), not from the sweep. Circular inputs and older
+   firmware keep their direction logic.
 4. On save: calibration fields as today plus the noise fields; the ends are pulled inward
    by `fine = max(1, hysteresis / 2)` counts so both ends stay reachable through the
    filter; the input's `filter_hysteresis` / `filter_smoothing` are updated in the same
    transaction.
 
-Session broadcasts are throttled to one per 50 ms while raw samples arrive.
+Session broadcasts are throttled to one per 50 ms while raw samples arrive; in `:ready`
+only a reading that changed by more than 2 counts is broadcast. With no raw sample for
+3 s in `:ready`, `:measuring_noise` or a hold step the public state says `stalled` (cleared
+when samples resume) and the wizard says "No data from the controller. Apply the
+configuration to the controller and check its cable."
+
+The session belongs to the LiveView that started it (`owner`): it stops when that process
+exits. One session runs per input; starting another stops the old one first and waits for
+it to end, so its "stream off" cannot follow the new "stream on" (the new session also
+renews the stream 250 ms after starting). Public states carry `session: pid` and results
+are `{:calibration_result, session_pid, result}`, so a page ignores events of a session it
+did not start. A session replaced this way reports `{:error, :superseded}`.
 
 With older firmware the session behaves exactly as today (no noise step, samples from
 `InputValue`, no filter values saved) and the wizard says that updating the controller
@@ -187,8 +213,8 @@ firmware enables automatic filtering.
 - New read-only "Filtering" column: "Light", "Medium" or "Heavy" with the measured noise
   (for example "Light · noise ±1"), or "Default" with a hint to calibrate when not measured.
 - Wizard step "Noise check": "Take your hand off the lever. If it stays where you leave it,
-  leave it near the middle." Progress for the 2 s capture; "The lever moved, measuring
-  again" on a retry. The result step shows the chosen filtering. Level 8 or higher adds
+  leave it near the middle." Progress for the 2 s capture; "The lever moved or was
+  touched, measuring again" on a retry. The result step shows the chosen filtering. Level 8 or higher adds
   "This input is noisy. Check its wiring: a loose ground, a long unshielded cable or a
   potentiometer above 10 kΩ."; saturated adds that the noise cannot be filtered out fully.
 - After a successful calibration whose filter values changed, the configuration is applied

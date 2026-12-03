@@ -1178,8 +1178,12 @@ defmodule Trenino.Hardware do
       first (default: true when the device on `port` runs firmware #{@analog_filter_firmware}
       or newer).
 
-  An angle-sensor input is calibrated as a circle (`circular: true`), so its lever may
-  cross the sensor's 0/max point anywhere.
+    * `:owner` - Optional. The process the session belongs to; it stops when the owner
+      exits (default: the caller).
+
+  A session already running for the input is stopped first. An angle-sensor input is
+  calibrated as a circle (`circular: true`), so its lever may cross the sensor's 0/max
+  point anywhere.
 
   Returns `{:ok, pid}` on success.
   """
@@ -1191,6 +1195,7 @@ defmodule Trenino.Hardware do
       |> Keyword.put_new(:max_hardware_value, Input.max_raw_value(input))
       |> Keyword.put_new(:circular, Input.angle_sensor?(input))
       |> Keyword.put_new_lazy(:raw_stream, fn -> analog_filter_port?(port) end)
+      |> Keyword.put_new(:owner, self())
       |> Keyword.merge(
         input_id: input.id,
         port: port,

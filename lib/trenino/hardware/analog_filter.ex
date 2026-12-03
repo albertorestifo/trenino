@@ -261,8 +261,8 @@ defmodule Trenino.Hardware.AnalogFilter do
   Returns `{level, saturated}`: #{@margin_levels} levels above the lightest level that is
   silent on the capture, at most 10; `saturated` when even level 10 is not silent.
   """
-  @spec choose_level([integer()]) :: {level(), boolean()}
-  def choose_level(xs) do
+  @spec choose_level([integer(), ...]) :: {level(), boolean()}
+  def choose_level([_ | _] = xs) do
     top = length(@ladder)
 
     @ladder
@@ -294,8 +294,8 @@ defmodule Trenino.Hardware.AnalogFilter do
 
   @doc """
   Measures a still capture (linear values: unwrap circular captures first) and chooses
-  its filter level. Check `moved?/2` first: a capture of a moving lever measures the
-  movement, not the noise.
+  its filter level. Check `moved?/2` and `disturbed?/1` first: a capture of a moving or
+  bumped lever measures the movement, not the noise.
   """
   @spec measure([integer()]) :: Measurement.t()
   def measure([_ | _] = xs) do
@@ -363,10 +363,30 @@ defmodule Trenino.Hardware.AnalogFilter do
     abs(last - first) > max(3, 3 * step_sigma(xs))
   end
 
-  # The difference of two samples has sqrt(2) times the noise of one.
-  defp step_sigma([_]), do: 0.0
+  @doc """
+  True when a still capture was disturbed by something other than noise: a bump that
+  returned, or a single spike. Its peak-to-peak spread is more than `max(6, 8 × sigma)`
+  counts, where sigma is the larger of `robust_sigma/1` and `step_sigma/1`.
 
-  defp step_sigma(xs) do
+  Gaussian noise spans about 6 sigma over 500 samples, so it is not disturbed; a clean
+  pot (two codes) never is.
+  """
+  @spec disturbed?([integer(), ...]) :: boolean()
+  def disturbed?([_ | _] = xs) do
+    sigma = max(robust_sigma(xs), step_sigma(xs))
+    peak_to_peak(xs) > max(6, 8 * sigma)
+  end
+
+  @doc """
+  Noise estimate from the differences between neighbouring samples: 1.4826 × their
+  median absolute value / sqrt(2). A slow move or a step in the middle of a capture
+  barely changes it.
+  """
+  @spec step_sigma([integer(), ...]) :: float()
+  def step_sigma([_]), do: 0.0
+
+  # The difference of two samples has sqrt(2) times the noise of one.
+  def step_sigma([_ | _] = xs) do
     steps = xs |> Enum.chunk_every(2, 1, :discard) |> Enum.map(fn [a, b] -> abs(b - a) end)
     @mad_to_sigma * median(steps) / :math.sqrt(2)
   end

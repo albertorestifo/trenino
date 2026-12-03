@@ -43,6 +43,11 @@ defmodule Trenino.Hardware.AnalogFilterTest do
     end
   end
 
+  test "choose_level/1 needs a capture" do
+    nothing = Enum.reject([1], &(&1 == 1))
+    assert_raise FunctionClauseError, fn -> AnalogFilter.choose_level(nothing) end
+  end
+
   describe "chatter/3" do
     test "a constant capture never chatters" do
       assert AnalogFilter.chatter(1, 2, List.duplicate(512, 500)) == 0
@@ -112,6 +117,35 @@ defmodule Trenino.Hardware.AnalogFilterTest do
       refute AnalogFilter.moved?(List.duplicate(500, 250) ++ List.duplicate(503, 250))
     end
 
+    test "disturbed?/1 sees a bump or a glitch" do
+      assert AnalogFilter.disturbed?(
+               List.duplicate(512, 200) ++ List.duplicate(700, 100) ++ List.duplicate(512, 200)
+             )
+
+      spike = still(512, 250) ++ [900] ++ still(512, 249)
+      assert AnalogFilter.disturbed?(spike)
+      refute AnalogFilter.moved?(spike)
+
+      refute AnalogFilter.disturbed?(still(512, 500))
+      refute AnalogFilter.disturbed?(List.duplicate(512, 500))
+    end
+
+    test "Gaussian noise is neither moved nor disturbed" do
+      for sigma <- [1, 3, 8], seed <- 1..10 do
+        :rand.seed(:exsss, {seed, sigma, 42})
+        capture = for _ <- 1..500, do: round(512 + sigma * :rand.normal())
+
+        refute AnalogFilter.disturbed?(capture), "sigma #{sigma}, seed #{seed}: disturbed"
+        refute AnalogFilter.moved?(capture), "sigma #{sigma}, seed #{seed}: moved"
+      end
+    end
+
+    test "step_sigma/1 follows sample-to-sample noise" do
+      assert AnalogFilter.step_sigma([5]) == 0.0
+      assert AnalogFilter.step_sigma(List.duplicate(5, 10)) == 0.0
+      assert AnalogFilter.step_sigma(still(512, 100)) > 0
+    end
+
     test "unwrap/2 follows a circular capture across zero" do
       assert AnalogFilter.unwrap([16_382, 16_383, 0, 1, 0, 16_383], 16_384) ==
                [16_382, 16_383, 16_384, 16_385, 16_384, 16_383]
@@ -120,4 +154,6 @@ defmodule Trenino.Hardware.AnalogFilterTest do
       assert AnalogFilter.unwrap([5, 6], 0) == [5, 6]
     end
   end
+
+  defp still(center, n), do: for(i <- 1..n, do: center + rem(i, 2))
 end

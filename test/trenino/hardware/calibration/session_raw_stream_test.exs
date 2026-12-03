@@ -142,13 +142,79 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     assert state.noise_attempt == 2
   end
 
-  test "a hold needs 50 raw samples", %{device: device, port: port} do
+  test "a bump or a glitch during the noise check is measured again", %{
+    device: device,
+    port: port
+  } do
+    input = adc_input(device)
+    pid = start(input, port)
+    samples(pid, port, 3, [512])
+    :ok = Session.advance_step(pid)
+
+    bump = List.duplicate(512, 200) ++ List.duplicate(700, 100) ++ List.duplicate(512, 200)
+    state = samples(pid, port, 3, bump)
+    assert state.current_step == :measuring_noise
+    assert state.noise_attempt == 2
+
+    state = samples(pid, port, 3, still(512, 250) ++ [900] ++ still(512, 249))
+    assert state.current_step == :measuring_noise
+    assert state.noise_attempt == 3
+
+    state = samples(pid, port, 3, still(512))
+    assert state.current_step == :collecting_min
+    assert state.noise.level == 3
+  end
+
+  test "after 3 rejected captures the next one is taken as it is", %{
+    device: device,
+    port: port
+  } do
+    input = adc_input(device)
+    pid = start(input, port)
+    samples(pid, port, 3, [512])
+    :ok = Session.advance_step(pid)
+
+    bump = List.duplicate(512, 200) ++ List.duplicate(700, 100) ++ List.duplicate(512, 200)
+
+    for attempt <- 2..4 do
+      state = samples(pid, port, 3, bump)
+      assert state.current_step == :measuring_noise
+      assert state.noise_attempt == attempt
+    end
+
+    state = samples(pid, port, 3, bump)
+    assert state.current_step == :collecting_min
+    assert state.noise_attempt == 4
+    assert %Measurement{level: level} = state.noise
+    assert level >= 8
+  end
+
+  test "Gaussian noise is not mistaken for a disturbance", %{device: device, port: port} do
+    for sigma <- [1, 3, 8], seed <- 1..3 do
+      {:ok, input} =
+        Hardware.create_input(device.id, %{pin: 10 + sigma * 4 + seed, input_type: :analog})
+
+      pid = start(input, port)
+      :rand.seed(:exsss, {seed, sigma, 7})
+      samples(pid, port, input.pin, [512])
+      :ok = Session.advance_step(pid)
+
+      state =
+        samples(pid, port, input.pin, for(_ <- 1..500, do: round(512 + sigma * :rand.normal())))
+
+      assert state.current_step == :collecting_min, "sigma #{sigma}, seed #{seed}"
+      assert state.noise_attempt == 1
+      Session.cancel(pid)
+    end
+  end
+
+  test "a hold needs 125 raw samples", %{device: device, port: port} do
     input = adc_input(device)
     pid = start(input, port)
     through_noise_check(pid, port, 3, 500)
 
-    state = samples(pid, port, 3, List.duplicate(100, 49))
-    assert state.hold_required == 50
+    state = samples(pid, port, 3, List.duplicate(100, 124))
+    assert state.hold_required == 125
     refute state.can_advance
     assert {:error, :insufficient_samples} = Session.advance_step(pid)
 
@@ -175,7 +241,7 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     samples(pid, port, 3, still(900, 200))
     :ok = Session.advance_step(pid)
 
-    assert_receive {:calibration_result, {:ok, %Calibration{} = cal}}, 1_000
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
 
     # fine = max(1, 2 div 2) = 1
     assert cal.min_value == 101
@@ -203,10 +269,125 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     samples(pid, port, 3, List.duplicate(100, 125))
     :ok = Session.advance_step(pid)
 
-    assert_receive {:calibration_result, {:ok, %Calibration{} = cal}}, 1_000
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
     assert cal.is_inverted
     assert cal.min_value == 899
     assert cal.max_value == 101
+  end
+
+  test "a hold flickering across the 1023/0 wrap is the range's edge", %{
+    device: device,
+    port: port
+  } do
+    input = adc_input(device)
+    pid = start(input, port)
+    through_noise_check(pid, port, 3, 500)
+
+    samples(pid, port, 3, for(i <- 1..125, do: if(rem(i, 2) == 0, do: 0, else: 1023)))
+    :ok = Session.advance_step(pid)
+    samples(pid, port, 3, Enum.to_list(0..400))
+    :ok = Session.advance_step(pid)
+    samples(pid, port, 3, List.duplicate(400, 125))
+    :ok = Session.advance_step(pid)
+
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
+    refute cal.is_inverted
+    refute cal.has_rollover
+    assert cal.min_value == 1
+    assert cal.max_value == 399
+  end
+
+  test "the direction comes from the holds, not a there-and-back sweep", %{
+    device: device,
+    port: port
+  } do
+    input = adc_input(device)
+    pid = start(input, port)
+    through_noise_check(pid, port, 3, 500)
+
+    samples(pid, port, 3, List.duplicate(100, 125))
+    :ok = Session.advance_step(pid)
+    samples(pid, port, 3, Enum.to_list(100..900) ++ Enum.to_list(900..100//-1))
+    :ok = Session.advance_step(pid)
+    samples(pid, port, 3, List.duplicate(900, 125))
+    :ok = Session.advance_step(pid)
+
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
+    refute cal.is_inverted
+    refute cal.has_rollover
+    assert cal.min_value == 101
+    assert cal.max_value == 899
+  end
+
+  test "stops when its owner goes away", %{device: device, port: port} do
+    input = adc_input(device)
+    owner = spawn(fn -> Process.sleep(:infinity) end)
+
+    {:ok, pid} =
+      Hardware.start_calibration_session(input, port, raw_stream: true, owner: owner)
+
+    assert_receive {:sent, ^port, %SetRawStream{pin: 3, enable: true}}
+    ref = Process.monitor(pid)
+    Process.exit(owner, :kill)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :normal}, 1_000
+    assert_receive {:sent, ^port, %SetRawStream{pin: 3, enable: false}}
+    assert Session.whereis(input.id) == nil
+  end
+
+  test "a new session for the input replaces the running one", %{device: device, port: port} do
+    input = adc_input(device)
+    old = start(input, port)
+    assert_receive {:sent, ^port, %SetRawStream{pin: 3, enable: true}}
+    assert Session.whereis(input.id) == old
+
+    {:ok, new} = Hardware.start_calibration_session(input, port, raw_stream: true)
+    on_exit(fn -> if Process.alive?(new), do: Session.cancel(new) end)
+
+    refute Process.alive?(old)
+    assert Session.whereis(input.id) == new
+    assert_receive {:calibration_result, ^old, {:error, :superseded}}
+
+    # The old session's "off" comes before the new session's "on".
+    assert next_raw_stream(port) == false
+    assert next_raw_stream(port) == true
+
+    # The new session renews the stream soon after it starts.
+    assert_receive {:sent, ^port, %SetRawStream{pin: 3, enable: true}}, 1_000
+  end
+
+  test "a still lever in the ready step is not broadcast again and again", %{
+    device: device,
+    port: port
+  } do
+    input = adc_input(device)
+    pid = start(input, port)
+    assert_receive {:session_started, _}
+
+    samples(pid, port, 3, still(512, 200))
+    assert count_messages(:sample_collected) == 1
+    refute_receive {:sample_collected, _}, 200
+
+    samples(pid, port, 3, [600])
+    assert_receive {:sample_collected, %{current_value: 600}}
+  end
+
+  test "says when no raw samples arrive, until they do", %{device: device, port: port} do
+    input = adc_input(device)
+    Session.subscribe(input.id)
+
+    {:ok, pid} =
+      Hardware.start_calibration_session(input, port, raw_stream: true, stall_ms: 0)
+
+    on_exit(fn -> if Process.alive?(pid), do: Session.cancel(pid) end)
+
+    send(pid, :check_stall)
+    assert Session.get_public_state(pid).stalled
+    assert_receive {:sample_collected, %{stalled: true}}
+
+    # The sample clears it at once (stall_ms 0 lets the next check set it again).
+    samples(pid, port, 3, [512])
+    assert_receive {:sample_collected, %{stalled: false, current_value: 512}}
   end
 
   test "a noisy input gets a heavy filter", %{device: device, port: port} do
@@ -244,7 +425,7 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     samples(pid, port, pin, List.duplicate(1000, 125))
     :ok = Session.advance_step(pid)
 
-    assert_receive {:calibration_result, {:ok, %Calibration{} = cal}}, 1_000
+    assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
     assert cal.circular
     assert cal.has_rollover
     refute cal.is_inverted
@@ -263,6 +444,14 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     count = count_messages(:sample_collected)
     assert count >= 1
     assert count < 10
+  end
+
+  defp next_raw_stream(port) do
+    receive do
+      {:sent, ^port, %SetRawStream{enable: enable}} -> enable
+    after
+      1_000 -> flunk("no SetRawStream sent")
+    end
   end
 
   defp count_messages(event, acc \\ 0) do

@@ -219,7 +219,10 @@ see [Calibrating](#calibrating) under Magnetic Angle Sensors.
 **Noise check** (firmware 3.5.0 or newer)<a id="noise-check"></a>
 - Take your hand off the lever. If it stays where you leave it, leave it near the middle
 - The controller streams unfiltered readings for 2 seconds and Trenino measures the noise
-- If the lever moved during the check, it is measured again
+- If the lever moved or was touched during the check, it is measured again (up to three
+  times; then the check accepts what it measured)
+- If no data arrives, the wizard says so: apply the configuration to the controller and
+  check its cable
 - The wizard moves on to the next step by itself
 
 With older firmware there is no noise check, and the wizard says that updating the
