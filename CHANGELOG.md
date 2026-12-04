@@ -23,6 +23,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
     levers whose calibration stops short of the ends of the range.
   - With controller firmware 3.6.0, the controller also reports an analog input whose
     signal wire is off, and an angle sensor that stops answering.
+- Firmware updates no longer ask which board a controller is when Trenino can tell.
+  Controllers with firmware 3.6.0 report their board; otherwise the USB id tells a
+  Leonardo, Micro, SparkFun Pro Micro, Uno or Mega apart. Trenino asks only when neither
+  does (for example a Nano with a CH340 or FTDI chip and older firmware).
+- **Your Devices** on the Firmware page lists each connected controller with its board
+  and version, and updates it in one click. **Update all** updates every outdated
+  controller whose board is known. Uno, Nano and Mega boards update at the same time;
+  Leonardo, Micro and Pro Micro boards update one after another.
 
 ## [0.9.4] - 2026-12-03
 
