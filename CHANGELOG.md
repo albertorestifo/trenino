@@ -6,19 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added
-
-- The firmware install page can be opened at any time, from **Settings** (Controller
-  Firmware) or from the devices menu in the header, not only from an update prompt or a
-  device that failed to connect.
-
-### Fixed
-
-- Calibrating a lever whose travel crosses the 0/1023 point of its potentiometer works
-  again with controller firmware 3.5.0 and later. Calibration missed the crossing when the
-  reading passed through values in between, so the lever read its minimum for half its
-  travel and then jumped to its maximum. Recalibrate such a lever to fix it.
-
 ## [0.9.5] - 2026-12-04
 
 ### Added
@@ -44,6 +31,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and version, and updates it in one click. **Update all** updates every outdated
   controller whose board is known. Uno, Nano and Mega boards update at the same time;
   Leonardo, Micro and Pro Micro boards update one after another.
+- The firmware install page can be opened at any time, from **Settings** (Controller
+  Firmware) or from the devices menu in the header, not only from an update prompt or a
+  device that failed to connect.
+
+### Fixed
+
+- Calibrating a lever whose travel crosses the 0/1023 point of its potentiometer works
+  again with controller firmware 3.5.0 and later. Calibration missed the crossing when the
+  reading passed through values in between, so the lever read its minimum for half its
+  travel and then jumped to its maximum. Recalibrate such a lever to fix it.
 
 ## [0.9.4] - 2026-12-03
 
