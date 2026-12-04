@@ -18,6 +18,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   - `:failed` - Cleanup complete, port will be retried after backoff
   """
 
+  alias Trenino.Firmware.BoardDetection
   alias Trenino.Serial.Protocol.IdentityResponse
 
   @type status :: :connecting | :discovering | :connected | :uploading | :disconnecting | :failed
@@ -29,6 +30,9 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
           failed_at: integer() | nil,
           device_config_id: integer() | nil,
           device_version: String.t() | nil,
+          usb_ids: {non_neg_integer(), non_neg_integer()} | nil,
+          board: String.t() | nil,
+          board_source: BoardDetection.source() | nil,
           upload_token: String.t() | nil,
           error_reason: String.t() | nil,
           error_type: atom() | nil,
@@ -42,6 +46,9 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     :pid,
     :device_config_id,
     :device_version,
+    :usb_ids,
+    :board,
+    :board_source,
     :failed_at,
     :upload_token,
     :error_reason,
@@ -72,6 +79,20 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     %__MODULE__{new(port, pid) | failures: failures}
   end
 
+  @doc """
+  Record the port's USB vendor and product id (nil when not listed) and the
+  board they name, until the device reports its own board.
+  """
+  @spec put_usb_ids(t(), {non_neg_integer(), non_neg_integer()} | nil) :: t()
+  def put_usb_ids(%__MODULE__{} = conn, usb_ids) do
+    put_board(%__MODULE__{conn | usb_ids: usb_ids}, BoardDetection.detect(nil, usb_ids))
+  end
+
+  defp put_board(%__MODULE__{} = conn, {board, source}),
+    do: %__MODULE__{conn | board: board, board_source: source}
+
+  defp put_board(%__MODULE__{} = conn, nil), do: %__MODULE__{conn | board: nil, board_source: nil}
+
   @doc "Transition to :discovering state after port opened successfully"
   @spec mark_discovering(t()) :: t()
   def mark_discovering(%__MODULE__{status: :connecting} = conn) do
@@ -82,15 +103,19 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   @spec mark_connected(t(), IdentityResponse.t()) :: t()
   def mark_connected(%__MODULE__{status: :discovering} = conn, %IdentityResponse{
         config_id: config_id,
-        version: version
+        version: version,
+        board: board
       }) do
-    %__MODULE__{
-      conn
-      | status: :connected,
-        device_config_id: config_id,
-        device_version: version,
-        failures: 0
-    }
+    put_board(
+      %__MODULE__{
+        conn
+        | status: :connected,
+          device_config_id: config_id,
+          device_version: version,
+          failures: 0
+      },
+      BoardDetection.detect(board, conn.usb_ids)
+    )
   end
 
   @doc """

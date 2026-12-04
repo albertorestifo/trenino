@@ -4,8 +4,9 @@ defmodule TreninoWeb.FirmwareLive do
 
   Allows users to:
   - Check for firmware updates from GitHub
-  - Download firmware for specific board types
-  - Upload firmware to connected devices
+  - See connected devices and update them, one at a time or all at once,
+    without choosing the board when the device's board is known
+  - Upload a release to a port, choosing the board when it is not known
   - View upload history
   """
 
@@ -14,27 +15,28 @@ defmodule TreninoWeb.FirmwareLive do
   require Logger
 
   alias Trenino.Firmware
-  alias Trenino.Firmware.{Compatibility, DeviceRegistry, FirmwareFile}
+  alias Trenino.Firmware.{Compatibility, DeviceRegistry, DeviceUpdate, FirmwareFile}
   alias Trenino.Serial.Connection
 
   @impl true
   def mount(_params, _session, socket) do
     releases = Firmware.list_releases(preload: [:firmware_files])
     upload_history = Firmware.list_upload_history(limit: 10, preload: [:firmware_file])
-    current_upload = Firmware.current_upload()
+    uploads = Map.new(Firmware.current_uploads(), &{&1.upload_id, upload_entry(&1)})
 
     {:ok,
      socket
      |> assign(:page_title, "Firmware")
      |> assign(:releases, releases)
      |> assign(:upload_history, upload_history)
-     |> assign(:current_upload, current_upload)
+     |> assign(:active_uploads, uploads)
+     |> assign(:device_errors, %{})
      |> assign(:checking_updates, false)
      |> assign(:selected_release, nil)
      |> assign(:selected_port, nil)
      |> assign(:selected_environment, nil)
+     |> assign(:changing_board, false)
      |> assign(:show_upload_modal, false)
-     |> assign(:upload_progress, nil)
      |> assign(:upload_error, nil)
      |> assign(:show_older_releases, false)
      |> assign(:serial_ports, [])
@@ -92,7 +94,10 @@ defmodule TreninoWeb.FirmwareLive do
        socket
        |> assign(:selected_release, latest_release)
        |> assign(:selected_port, port)
-       |> assign(:show_upload_modal, true)}
+       |> assign(:selected_environment, nil)
+       |> assign(:changing_board, false)
+       |> assign(:show_upload_modal, true)
+       |> detect_environment()}
     else
       {:noreply, socket}
     end
@@ -100,7 +105,8 @@ defmodule TreninoWeb.FirmwareLive do
 
   @impl true
   def handle_info({:devices_updated, devices}, socket) do
-    {:noreply, socket |> assign(:nav_devices, devices) |> refresh_serial_ports()}
+    {:noreply,
+     socket |> assign(:nav_devices, devices) |> detect_environment() |> refresh_serial_ports()}
   end
 
   @impl true
@@ -115,43 +121,69 @@ defmodule TreninoWeb.FirmwareLive do
 
   # Upload events
   @impl true
-  def handle_info({:upload_started, _upload_id, _port, _environment}, socket) do
+  def handle_info({event, upload_id, port, environment}, socket)
+      when event in [:upload_queued, :upload_started] do
+    status = if event == :upload_queued, do: :queued, else: :running
+
+    entry = %{
+      port: port,
+      environment: environment,
+      status: status,
+      percent: 0,
+      message: if(status == :queued, do: "Waiting for the board before it", else: "Starting...")
+    }
+
     {:noreply,
      socket
-     |> assign(:upload_progress, %{percent: 0, message: "Starting upload..."})
-     |> assign(:current_upload, Firmware.current_upload())}
+     |> update(:active_uploads, &Map.put(&1, upload_id, entry))
+     |> update(:device_errors, &Map.delete(&1, port))}
   end
 
   @impl true
-  def handle_info({:upload_progress, _upload_id, percent, message}, socket) do
-    {:noreply, assign(socket, :upload_progress, %{percent: percent, message: message})}
+  def handle_info({:upload_progress, upload_id, percent, message}, socket) do
+    {:noreply,
+     update(socket, :active_uploads, fn uploads ->
+       case uploads do
+         %{^upload_id => entry} ->
+           Map.put(uploads, upload_id, %{entry | percent: percent, message: message})
+
+         _ ->
+           uploads
+       end
+     end)}
   end
 
   @impl true
-  def handle_info({:upload_completed, _upload_id, _duration_ms}, socket) do
-    {:noreply,
-     socket
-     |> assign(:current_upload, nil)
-     |> assign(:upload_progress, nil)
-     |> assign(:show_upload_modal, false)
-     |> assign(
-       :upload_history,
-       Firmware.list_upload_history(limit: 10, preload: [:firmware_file])
-     )
-     |> put_flash(:info, "Firmware uploaded")}
+  def handle_info({:upload_completed, upload_id, _duration_ms}, socket) do
+    {entry, uploads} = Map.pop(socket.assigns.active_uploads, upload_id)
+
+    socket =
+      socket
+      |> assign(:active_uploads, uploads)
+      |> refresh_history()
+      |> put_flash(:info, completed_message(entry))
+
+    {:noreply, maybe_close_modal_for(socket, entry)}
   end
 
   @impl true
-  def handle_info({:upload_failed, _upload_id, _reason, message}, socket) do
-    {:noreply,
-     socket
-     |> assign(:current_upload, nil)
-     |> assign(:upload_progress, nil)
-     |> assign(:upload_error, message)
-     |> assign(
-       :upload_history,
-       Firmware.list_upload_history(limit: 10, preload: [:firmware_file])
-     )}
+  def handle_info({:upload_failed, upload_id, reason, message}, socket) do
+    {entry, uploads} = Map.pop(socket.assigns.active_uploads, upload_id)
+    socket = socket |> assign(:active_uploads, uploads) |> refresh_history()
+
+    socket =
+      cond do
+        is_nil(entry) or reason == :cancelled ->
+          socket
+
+        socket.assigns.show_upload_modal and socket.assigns.selected_port == entry.port ->
+          assign(socket, :upload_error, message)
+
+        true ->
+          update(socket, :device_errors, &Map.put(&1, entry.port, message))
+      end
+
+    {:noreply, socket}
   end
 
   @impl true
@@ -230,6 +262,7 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:selected_release, release)
      |> assign(:selected_port, nil)
      |> assign(:selected_environment, nil)
+     |> assign(:changing_board, false)
      |> assign(:show_upload_modal, true)
      |> assign(:upload_error, nil)
      |> refresh_serial_ports()}
@@ -246,7 +279,12 @@ defmodule TreninoWeb.FirmwareLive do
   @impl true
   def handle_event("select_port", %{"port" => port}, socket) do
     if port != "" do
-      {:noreply, assign(socket, :selected_port, port)}
+      {:noreply,
+       socket
+       |> assign(:selected_port, port)
+       |> assign(:selected_environment, nil)
+       |> assign(:changing_board, false)
+       |> detect_environment()}
     else
       {:noreply, socket}
     end
@@ -262,49 +300,84 @@ defmodule TreninoWeb.FirmwareLive do
   end
 
   @impl true
+  def handle_event("change_board", _, socket) do
+    {:noreply, assign(socket, :changing_board, true)}
+  end
+
+  @impl true
   def handle_event("start_upload", _, socket) do
     port = socket.assigns.selected_port
     environment = socket.assigns.selected_environment
     release = socket.assigns.selected_release
 
-    with :ok <- check_compatible(release),
-         {:ok, file} <- find_or_download_file(release, environment),
-         {:ok, _upload_id} <- Firmware.start_upload(port, environment, file.id) do
-      {:noreply, assign(socket, :upload_error, nil)}
-    else
-      {:error, :incompatible} ->
+    case start_device_upload(release, port, environment) do
+      {:ok, _upload_id} -> {:noreply, assign(socket, :upload_error, nil)}
+      {:error, reason} -> {:noreply, assign(socket, :upload_error, start_error_message(reason))}
+    end
+  end
+
+  # One device from the device list. A known board updates right away; an
+  # unknown one opens the upload modal on that port to choose it.
+  @impl true
+  def handle_event("update_device", %{"port" => port}, socket) do
+    release = latest_compatible_release(socket.assigns.releases)
+
+    case Enum.find(device_updates(socket.assigns), &(&1.port == port)) do
+      %DeviceUpdate{file: %FirmwareFile{}} = plan when release != nil ->
+        {:noreply, start_device_update(socket, release, plan)}
+
+      _ when release != nil ->
         {:noreply,
-         assign(
-           socket,
-           :upload_error,
-           "This firmware is not compatible with this version of the app."
-         )}
+         socket
+         |> assign(:selected_release, release)
+         |> assign(:selected_port, port)
+         |> assign(:selected_environment, nil)
+         |> assign(:changing_board, false)
+         |> assign(:show_upload_modal, true)
+         |> assign(:upload_error, nil)
+         |> refresh_serial_ports()}
 
-      {:error, :no_firmware_for_environment} ->
-        {:noreply, assign(socket, :upload_error, "No firmware available for this device.")}
+      _ ->
+        {:noreply, socket}
+    end
+  end
 
-      {:error, reason} ->
-        log_upload_start_failure(reason)
+  # Every outdated device whose board is known. The upload manager runs them
+  # in parallel where that is safe and queues the rest.
+  @impl true
+  def handle_event("update_all", _, socket) do
+    case latest_compatible_release(socket.assigns.releases) do
+      nil ->
+        {:noreply, socket}
 
-        {:noreply,
-         assign(
-           socket,
-           :upload_error,
-           "The upload could not start. Check that the device is still connected, then try again."
-         )}
+      release ->
+        socket =
+          socket.assigns
+          |> device_updates()
+          |> Enum.filter(&updatable?(&1, socket.assigns.active_uploads))
+          |> Enum.reduce(socket, &start_device_update(&2, release, &1))
+
+        {:noreply, socket}
     end
   end
 
   @impl true
-  def handle_event("cancel_upload", _, socket) do
-    case socket.assigns.current_upload do
-      %{upload_id: upload_id} ->
-        Firmware.cancel_upload(upload_id)
-        {:noreply, socket}
-
-      nil ->
-        {:noreply, socket}
+  def handle_event("cancel_upload", %{"upload-id" => upload_id}, socket) do
+    if Map.has_key?(socket.assigns.active_uploads, upload_id) do
+      Firmware.cancel_upload(upload_id)
     end
+
+    {:noreply, socket}
+  end
+
+  @impl true
+  def handle_event("cancel_upload", _, socket) do
+    case upload_for_port(socket.assigns.active_uploads, socket.assigns.selected_port) do
+      {upload_id, _entry} -> Firmware.cancel_upload(upload_id)
+      nil -> :ok
+    end
+
+    {:noreply, socket}
   end
 
   @impl true
@@ -321,6 +394,124 @@ defmodule TreninoWeb.FirmwareLive do
 
   defp log_upload_start_failure(reason) do
     Logger.error("Firmware upload could not start: #{inspect(reason)}")
+  end
+
+  defp start_device_update(socket, release, %DeviceUpdate{} = plan) do
+    case start_device_upload(release, plan.port, plan.board) do
+      {:ok, _upload_id} ->
+        socket
+
+      {:error, reason} ->
+        update(socket, :device_errors, &Map.put(&1, plan.port, start_error_message(reason)))
+    end
+  end
+
+  defp start_device_upload(release, port, environment) do
+    with :ok <- check_compatible(release),
+         {:ok, file} <- find_or_download_file(release, environment),
+         {:ok, upload_id} <- Firmware.start_upload(port, environment, file.id) do
+      {:ok, upload_id}
+    else
+      {:error, reason} = error ->
+        log_upload_start_failure(reason)
+        error
+    end
+  end
+
+  defp start_error_message(:incompatible),
+    do: "This firmware is not compatible with this version of the app."
+
+  defp start_error_message(:no_firmware_for_environment),
+    do: "No firmware available for this device."
+
+  defp start_error_message(:upload_in_progress),
+    do: "This device is already being updated."
+
+  defp start_error_message(_reason),
+    do: "The upload could not start. Check that the device is still connected, then try again."
+
+  defp upload_entry(upload) do
+    %{
+      port: upload.port,
+      environment: upload.environment,
+      status: upload.status,
+      percent: 0,
+      message:
+        if(upload.status == :queued, do: "Waiting for the board before it", else: "Uploading...")
+    }
+  end
+
+  defp upload_for_port(_uploads, nil), do: nil
+
+  defp upload_for_port(uploads, port) do
+    Enum.find(uploads, fn {_id, entry} -> entry.port == port end)
+  end
+
+  defp refresh_history(socket) do
+    assign(
+      socket,
+      :upload_history,
+      Firmware.list_upload_history(limit: 10, preload: [:firmware_file])
+    )
+  end
+
+  defp completed_message(nil), do: "Firmware uploaded"
+  defp completed_message(%{port: port}), do: "Firmware uploaded to #{port}"
+
+  defp maybe_close_modal_for(socket, %{port: port}) do
+    if socket.assigns.show_upload_modal and socket.assigns.selected_port == port do
+      assign(socket, show_upload_modal: false, upload_error: nil)
+    else
+      socket
+    end
+  end
+
+  defp maybe_close_modal_for(socket, nil), do: socket
+
+  # Fills in the board of the port chosen in the upload modal when the device
+  # is known, unless the user chose to pick it themselves.
+  defp detect_environment(
+         %{assigns: %{show_upload_modal: true, selected_environment: nil}} = socket
+       ) do
+    %{selected_release: release, selected_port: port, changing_board: changing?} = socket.assigns
+
+    with false <- changing?,
+         %DeviceUpdate{board: board} when is_binary(board) <-
+           modal_plan(socket.assigns, release, port) do
+      assign(socket, :selected_environment, board)
+    else
+      _ -> socket
+    end
+  end
+
+  defp detect_environment(socket), do: socket
+
+  defp modal_plan(_assigns, nil, _port), do: nil
+  defp modal_plan(_assigns, _release, nil), do: nil
+
+  defp modal_plan(assigns, release, port) do
+    case Enum.find(assigns.nav_devices, &(&1.port == port)) do
+      nil -> nil
+      device -> DeviceUpdate.plan(device, release)
+    end
+  end
+
+  defp latest_compatible_release(releases), do: Enum.find(releases, &Compatibility.compatible?/1)
+
+  # Devices that run Trenino firmware (or are being flashed), with their plan
+  # against the newest release this app supports.
+  defp device_updates(assigns) do
+    release = latest_compatible_release(assigns.releases)
+
+    assigns.nav_devices
+    |> Enum.filter(&(&1.status in [:connected, :uploading]))
+    |> Enum.sort_by(& &1.port)
+    |> Enum.map(&DeviceUpdate.plan(&1, release))
+  end
+
+  defp updatable?(%DeviceUpdate{} = plan, uploads) do
+    plan.outdated? and DeviceUpdate.board_known?(plan) and
+      upload_for_port(uploads, plan.port) == nil
   end
 
   defp check_compatible(release) do
@@ -375,11 +566,19 @@ defmodule TreninoWeb.FirmwareLive do
         [] -> {nil, []}
       end
 
+    device_updates = device_updates(assigns)
+
     assigns =
       assigns
       |> assign(:available_ports, available_ports)
       |> assign(:latest_release, latest_release)
       |> assign(:older_releases, older_releases)
+      |> assign(:device_updates, device_updates)
+      |> assign(:target_release, latest_compatible_release(assigns.releases))
+      |> assign(
+        :updatable_count,
+        Enum.count(device_updates, &updatable?(&1, assigns.active_uploads))
+      )
 
     ~H"""
     <main class="flex-1 p-4 sm:p-8">
@@ -407,6 +606,17 @@ defmodule TreninoWeb.FirmwareLive do
         <.empty_releases :if={Enum.empty?(@releases)} checking={@checking_updates} />
 
         <div :if={not Enum.empty?(@releases)} class="space-y-8">
+          <.devices_section
+            :if={@target_release && @device_updates != []}
+            device_updates={@device_updates}
+            device_names={@nav_device_names}
+            nav_devices={@nav_devices}
+            target_release={@target_release}
+            uploads={@active_uploads}
+            device_errors={@device_errors}
+            updatable_count={@updatable_count}
+          />
+
           <section>
             <h2 class="text-xl font-semibold mb-4">Available Releases</h2>
             <div class="space-y-4">
@@ -464,11 +674,131 @@ defmodule TreninoWeb.FirmwareLive do
       available_ports={@available_ports}
       selected_port={@selected_port}
       environment={@selected_environment}
-      progress={@upload_progress}
+      changing_board={@changing_board}
+      detected={modal_plan(assigns, @selected_release, @selected_port)}
+      upload={upload_for_port(@active_uploads, @selected_port)}
       error={@upload_error}
-      current_upload={@current_upload}
     />
     """
+  end
+
+  attr :device_updates, :list, required: true
+  attr :device_names, :map, required: true
+  attr :nav_devices, :list, required: true
+  attr :target_release, :map, required: true
+  attr :uploads, :map, required: true
+  attr :device_errors, :map, required: true
+  attr :updatable_count, :integer, required: true
+
+  # Connected devices against the newest release this app supports. A device
+  # whose board is known updates with one click; "Update all" updates every
+  # outdated device whose board is known.
+  defp devices_section(assigns) do
+    unknown_count =
+      Enum.count(assigns.device_updates, fn plan ->
+        plan.outdated? and not DeviceUpdate.board_known?(plan) and
+          upload_for_port(assigns.uploads, plan.port) == nil
+      end)
+
+    assigns = assign(assigns, :unknown_count, unknown_count)
+
+    ~H"""
+    <section id="device-updates">
+      <div class="flex items-center justify-between gap-4 mb-4">
+        <h2 class="text-xl font-semibold">Your Devices</h2>
+        <button
+          :if={@updatable_count >= 2}
+          id="update-all-devices"
+          phx-click="update_all"
+          class="btn btn-primary btn-sm"
+        >
+          <.icon name="hero-arrow-up-tray" class="w-4 h-4" />
+          Update all ({@updatable_count}) to v{@target_release.version}
+        </button>
+      </div>
+      <p :if={@updatable_count >= 2 and @unknown_count > 0} class="text-xs text-muted mb-3">
+        {if @unknown_count == 1,
+          do: "One device needs its board chosen first, so Update all skips it.",
+          else: "#{@unknown_count} devices need their board chosen first, so Update all skips them."}
+      </p>
+      <div class="border border-base-300 rounded-xl bg-base-200 divide-y divide-base-300">
+        <.device_update_row
+          :for={plan <- @device_updates}
+          plan={plan}
+          name={device_name(@nav_devices, @device_names, plan.port)}
+          target_version={@target_release.version}
+          upload={upload_for_port(@uploads, plan.port)}
+          error={Map.get(@device_errors, plan.port)}
+        />
+      </div>
+    </section>
+    """
+  end
+
+  attr :plan, DeviceUpdate, required: true
+  attr :name, :string, default: nil
+  attr :target_version, :string, required: true
+  attr :upload, :any, required: true
+  attr :error, :string, default: nil
+
+  defp device_update_row(assigns) do
+    ~H"""
+    <div id={"device-update-#{@plan.port}"} class="p-4">
+      <div class="flex items-start justify-between gap-4">
+        <div class="min-w-0">
+          <p class="font-medium truncate">{@name || @plan.port}</p>
+          <p class="text-xs text-muted mt-1 flex flex-wrap gap-x-2">
+            <span :if={@name} class="font-mono">{@plan.port}</span>
+            <span :if={@plan.version} class="font-mono">v{@plan.version}</span>
+            <span :if={@plan.board_name}>{@plan.board_name}</span>
+            <span :if={!@plan.board_name}>Board not known yet</span>
+          </p>
+        </div>
+        <div class="shrink-0 flex items-center gap-2">
+          <%= cond do %>
+            <% @upload -> %>
+              <button
+                phx-click="cancel_upload"
+                phx-value-upload-id={elem(@upload, 0)}
+                class="btn btn-ghost btn-xs"
+                aria-label={"Cancel the update of #{@name || @plan.port}"}
+              >
+                Cancel
+              </button>
+            <% @plan.outdated? -> %>
+              <button
+                phx-click="update_device"
+                phx-value-port={@plan.port}
+                class="btn btn-outline btn-sm"
+              >
+                {if DeviceUpdate.board_known?(@plan),
+                  do: "Update to v#{@target_version}",
+                  else: "Choose board and update"}
+              </button>
+            <% true -> %>
+              <.status_chip kind={:ok} label="Up to date" />
+          <% end %>
+        </div>
+      </div>
+      <div :if={@upload} class="mt-3">
+        <p class="text-xs" role="status" aria-live="polite">{elem(@upload, 1).message}</p>
+        <progress
+          :if={elem(@upload, 1).status == :running}
+          class="progress progress-primary w-full mt-1"
+          value={elem(@upload, 1).percent}
+          max="100"
+        ></progress>
+      </div>
+      <p :if={@error && !@upload} class="text-xs text-error mt-2">{@error}</p>
+    </div>
+    """
+  end
+
+  defp device_name(devices, names, port) do
+    case Enum.find(devices, &(&1.port == port)) do
+      %{device_config_id: id} when not is_nil(id) -> Map.get(names, id)
+      _ -> nil
+    end
   end
 
   attr :checking, :boolean, required: true
@@ -624,13 +954,23 @@ defmodule TreninoWeb.FirmwareLive do
   attr :available_ports, :list, required: true
   attr :selected_port, :string, required: true
   attr :environment, :string, required: true
-  attr :progress, :map, required: true
+  attr :changing_board, :boolean, required: true
+  attr :detected, :any, required: true, doc: "DeviceUpdate of the selected port, or nil"
+  attr :upload, :any, required: true, doc: "{upload_id, entry} of the selected port, or nil"
   attr :error, :string, required: true
-  attr :current_upload, :any, required: true
 
   defp upload_modal(assigns) do
     device_options = DeviceRegistry.select_options()
-    uploading = assigns.current_upload != nil
+    uploading = assigns.upload != nil
+    progress = if assigns.upload, do: elem(assigns.upload, 1)
+
+    # The board is shown instead of asked when the device's board is known and
+    # it is still the one selected.
+    board_shown? =
+      not assigns.changing_board and
+        match?(%DeviceUpdate{board: b} when is_binary(b), assigns.detected) and
+        assigns.detected.board == assigns.environment
+
     no_ports = Enum.empty?(assigns.available_ports)
     compatible? = Compatibility.compatible?(assigns.release)
 
@@ -639,6 +979,8 @@ defmodule TreninoWeb.FirmwareLive do
       |> assign(:compatible, compatible?)
       |> assign(:device_options, device_options)
       |> assign(:uploading, uploading)
+      |> assign(:progress, progress)
+      |> assign(:board_shown, board_shown?)
       |> assign(:no_ports, no_ports)
 
     ~H"""
@@ -696,8 +1038,32 @@ defmodule TreninoWeb.FirmwareLive do
             </label>
           </form>
 
-          <%!-- Device selection --%>
-          <form id="environment-selection-form" phx-change="select_environment" class="form-control">
+          <%!-- Board: shown when known, asked otherwise --%>
+          <div :if={@board_shown} id="detected-board" class="form-control">
+            <label class="label">
+              <span class="label-text font-medium">Device Type</span>
+            </label>
+            <div class="flex items-center justify-between gap-2 px-1">
+              <div>
+                <p class="font-medium">{@detected.board_name}</p>
+                <p class="text-xs text-muted">
+                  {if @detected.board_source == :device,
+                    do: "Reported by the device",
+                    else: "Recognized from the device's USB id"}
+                </p>
+              </div>
+              <button type="button" phx-click="change_board" class="btn btn-ghost btn-xs">
+                Change
+              </button>
+            </div>
+          </div>
+
+          <form
+            :if={!@board_shown}
+            id="environment-selection-form"
+            phx-change="select_environment"
+            class="form-control"
+          >
             <label class="label">
               <span class="label-text font-medium">Device Type</span>
             </label>

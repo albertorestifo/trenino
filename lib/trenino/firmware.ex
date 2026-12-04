@@ -25,7 +25,7 @@ defmodule Trenino.Firmware do
 
   defdelegate cancel_upload(upload_id), to: Trenino.Firmware.UploadManager
   defdelegate subscribe_uploads(), to: Trenino.Firmware.UploadManager
-  defdelegate current_upload(), to: Trenino.Firmware.UploadManager
+  defdelegate current_uploads(), to: Trenino.Firmware.UploadManager
 
   # Delegate download operations to Downloader
   defdelegate check_for_updates(), to: Trenino.Firmware.Downloader

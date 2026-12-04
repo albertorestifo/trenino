@@ -5,7 +5,12 @@ defmodule Trenino.Firmware.UploadManager do
   Tracks in-flight uploads, manages avrdude tasks,
   broadcasts progress events, and handles timeouts.
 
-  Only one upload can be in progress at a time.
+  Several devices can be flashed at once, one upload per port. Boards that
+  enter their bootloader with a 1200bps touch (Leonardo, Micro, Pro Micro)
+  are the exception: their bootloader comes up on a port the uploader has to
+  find by watching which port appears, so two of them at once could be
+  confused for each other. Those uploads run one at a time; a touch upload
+  requested while another runs is queued and starts when it ends.
   """
 
   use GenServer
@@ -13,11 +18,14 @@ defmodule Trenino.Firmware.UploadManager do
   require Logger
 
   alias Trenino.Firmware
-  alias Trenino.Firmware.{FilePath, FirmwareFile, Uploader}
+  alias Trenino.Firmware.{DeviceRegistry, FilePath, FirmwareFile, Uploader}
   alias Trenino.Serial.Connection
 
   @pubsub_topic "firmware:uploads"
   @upload_timeout_ms 120_000
+  # Pause between two touch uploads, so the board flashed first has dropped
+  # its bootloader port and re-enumerated before the next touch.
+  @touch_gap_ms 2_000
 
   defmodule State do
     @moduledoc false
@@ -27,17 +35,26 @@ defmodule Trenino.Firmware.UploadManager do
             port: String.t(),
             environment: String.t(),
             firmware_file_id: integer(),
+            touch?: boolean(),
+            status: :queued | :running,
             task_ref: reference() | nil,
             task_pid: pid() | nil,
-            release_token: String.t(),
-            started_at: integer()
+            release_token: String.t() | nil,
+            started_at: integer() | nil
           }
 
+    @typedoc """
+    `uploads` holds running and queued uploads by id; `queue` lists queued
+    upload ids in start order. `touch_gap?` is true during the pause after a
+    touch upload ends, while the next one may not start yet.
+    """
     @type t :: %__MODULE__{
-            current_upload: upload_info() | nil
+            uploads: %{String.t() => upload_info()},
+            queue: [String.t()],
+            touch_gap?: boolean()
           }
 
-    defstruct [:current_upload]
+    defstruct uploads: %{}, queue: [], touch_gap?: false
   end
 
   # Client API
@@ -57,8 +74,9 @@ defmodule Trenino.Firmware.UploadManager do
 
   ## Returns
 
-    * `{:ok, upload_id}` - Upload started
-    * `{:error, :upload_in_progress}` - Another upload is in progress
+    * `{:ok, upload_id}` - Upload started, or queued behind another touch upload
+      (an `:upload_queued` event is sent instead of `:upload_started`)
+    * `{:error, :upload_in_progress}` - This port already has an upload
     * `{:error, :firmware_not_downloaded}` - Firmware file not cached locally
     * `{:error, reason}` - Other error
   """
@@ -80,7 +98,7 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   @doc """
-  Cancel the current upload.
+  Cancel an upload, running or queued.
   """
   @spec cancel_upload(String.t()) :: :ok | {:error, :not_found}
   def cancel_upload(upload_id) do
@@ -88,17 +106,18 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   @doc """
-  Get the current upload status.
+  Running and queued uploads, oldest first.
   """
-  @spec current_upload() :: State.upload_info() | nil
-  def current_upload do
-    GenServer.call(__MODULE__, :current_upload)
+  @spec current_uploads() :: [State.upload_info()]
+  def current_uploads do
+    GenServer.call(__MODULE__, :current_uploads)
   end
 
   @doc """
   Subscribe to upload events.
 
   Events:
+    * `{:upload_queued, upload_id, port, environment}`
     * `{:upload_started, upload_id, port, environment}`
     * `{:upload_progress, upload_id, percent, message}`
     * `{:upload_completed, upload_id, duration_ms}`
@@ -118,46 +137,53 @@ defmodule Trenino.Firmware.UploadManager do
 
   @impl true
   def handle_call({:start_upload, port, environment, firmware_file_id}, _from, %State{} = state) do
-    if state.current_upload != nil do
-      {:reply, {:error, :upload_in_progress}, state}
+    with :ok <- check_port_free(state, port),
+         {:ok, file} <- Firmware.get_firmware_file(firmware_file_id, preload: [:firmware_release]),
+         :ok <- verify_firmware_downloaded(file),
+         {:ok, upload, state} <-
+           queue_or_launch(state, new_upload(port, environment, firmware_file_id), file) do
+      {:reply, {:ok, upload.upload_id}, state}
     else
-      case do_start_upload(port, environment, firmware_file_id) do
-        {:ok, upload_info} ->
-          {:reply, {:ok, upload_info.upload_id}, %{state | current_upload: upload_info}}
-
-        {:error, reason} ->
-          {:reply, {:error, reason}, state}
-      end
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
   @impl true
   def handle_call({:cancel_upload, upload_id}, _from, %State{} = state) do
-    case state.current_upload do
-      %{upload_id: ^upload_id} = upload ->
+    case Map.get(state.uploads, upload_id) do
+      %{status: :running} = upload ->
         do_cancel_upload(upload)
-        {:reply, :ok, %{state | current_upload: nil}}
+        {:reply, :ok, finish(state, upload)}
 
-      _ ->
+      %{status: :queued} = upload ->
+        broadcast({:upload_failed, upload_id, :cancelled, "Upload cancelled by user"})
+        Logger.info("Cancelled queued firmware upload #{upload_id}")
+        {:reply, :ok, drop_queued(state, upload)}
+
+      nil ->
         {:reply, {:error, :not_found}, state}
     end
   end
 
   @impl true
-  def handle_call(:current_upload, _from, state) do
-    {:reply, state.current_upload, state}
+  def handle_call(:current_uploads, _from, %State{} = state) do
+    uploads =
+      Enum.map(state.queue, &Map.fetch!(state.uploads, &1))
+      |> then(&(running_uploads(state) ++ &1))
+
+    {:reply, uploads, state}
   end
 
   @impl true
   def handle_info({ref, result}, %State{} = state) when is_reference(ref) do
     # Task completed
-    case state.current_upload do
-      %{task_ref: ^ref} = upload ->
+    case find_by_ref(state, ref) do
+      %{} = upload ->
         Process.demonitor(ref, [:flush])
         handle_upload_result(upload, result)
-        {:noreply, %{state | current_upload: nil}}
+        {:noreply, finish(state, upload)}
 
-      _ ->
+      nil ->
         {:noreply, state}
     end
   end
@@ -165,10 +191,24 @@ defmodule Trenino.Firmware.UploadManager do
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, reason}, %State{} = state) do
     # Task crashed
-    case state.current_upload do
-      %{task_ref: ^ref} = upload ->
+    case find_by_ref(state, ref) do
+      %{} = upload ->
         handle_upload_crash(upload, reason)
-        {:noreply, %{state | current_upload: nil}}
+        {:noreply, finish(state, upload)}
+
+      nil ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:upload_timeout, upload_id}, %State{} = state) do
+    case Map.get(state.uploads, upload_id) do
+      %{status: :running} = upload ->
+        Logger.warning("Upload timed out: #{upload_id}")
+        report_upload_failure("firmware_upload_failed", upload, :timeout, %{})
+        do_cancel_upload(upload, :timeout, Uploader.error_message(:timeout))
+        {:noreply, finish(state, upload)}
 
       _ ->
         {:noreply, state}
@@ -176,35 +216,139 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   @impl true
-  def handle_info({:upload_timeout, upload_id}, %State{} = state) do
-    case state.current_upload do
-      %{upload_id: ^upload_id} = upload ->
-        Logger.warning("Upload timed out: #{upload_id}")
-        report_upload_failure("firmware_upload_failed", upload, :timeout, %{})
-        do_cancel_upload(upload)
-        broadcast({:upload_failed, upload_id, :timeout, Uploader.error_message(:timeout)})
-        {:noreply, %{state | current_upload: nil}}
-
-      _ ->
-        {:noreply, state}
-    end
+  def handle_info(:touch_gap_over, %State{} = state) do
+    {:noreply, start_next_queued(%State{state | touch_gap?: false})}
   end
 
   # Private functions
 
-  defp do_start_upload(port, environment, firmware_file_id) do
-    with {:ok, file} <- Firmware.get_firmware_file(firmware_file_id, preload: [:firmware_release]),
-         :ok <- verify_firmware_downloaded(file),
-         {:ok, release_token} <- Connection.request_upload_access(port) do
-      upload_id = generate_upload_id()
+  defp queue_or_launch(%State{} = state, upload, file) do
+    if upload.touch? and touch_busy?(state) do
+      broadcast({:upload_queued, upload.upload_id, upload.port, upload.environment})
+      Logger.info("Queued firmware upload #{upload.upload_id} to #{upload.port} behind another")
 
+      {:ok, upload,
+       %State{
+         state
+         | uploads: Map.put(state.uploads, upload.upload_id, upload),
+           queue: state.queue ++ [upload.upload_id]
+       }}
+    else
+      with {:ok, running} <- launch(upload, file) do
+        {:ok, running, put_upload(state, running)}
+      end
+    end
+  end
+
+  defp check_port_free(%State{uploads: uploads}, port) do
+    if Enum.any?(Map.values(uploads), &(&1.port == port)),
+      do: {:error, :upload_in_progress},
+      else: :ok
+  end
+
+  defp new_upload(port, environment, firmware_file_id) do
+    %{
+      upload_id: generate_upload_id(),
+      port: port,
+      environment: environment,
+      firmware_file_id: firmware_file_id,
+      touch?: touch_board?(environment),
+      status: :queued,
+      task_ref: nil,
+      task_pid: nil,
+      release_token: nil,
+      started_at: nil
+    }
+  end
+
+  defp touch_board?(environment) do
+    case DeviceRegistry.get_device_config(environment) do
+      {:ok, config} -> config.use_1200bps_touch == true
+      {:error, :unknown_device} -> false
+    end
+  end
+
+  # A touch upload is running, waiting in the queue, or the pause after one
+  # has not passed yet.
+  defp touch_busy?(%State{} = state) do
+    state.touch_gap? or state.queue != [] or
+      Enum.any?(running_uploads(state), & &1.touch?)
+  end
+
+  defp running_uploads(%State{uploads: uploads}) do
+    uploads
+    |> Map.values()
+    |> Enum.filter(&(&1.status == :running))
+    |> Enum.sort_by(& &1.started_at)
+  end
+
+  defp find_by_ref(%State{uploads: uploads}, ref) do
+    Enum.find_value(uploads, fn
+      {_id, %{task_ref: ^ref} = upload} -> upload
+      _ -> nil
+    end)
+  end
+
+  defp put_upload(%State{} = state, upload) do
+    %State{state | uploads: Map.put(state.uploads, upload.upload_id, upload)}
+  end
+
+  defp drop_queued(%State{} = state, upload) do
+    %State{
+      state
+      | uploads: Map.delete(state.uploads, upload.upload_id),
+        queue: List.delete(state.queue, upload.upload_id)
+    }
+  end
+
+  # A running upload ended. After a touch upload, the next queued one starts
+  # once the pause has passed.
+  defp finish(%State{} = state, upload) do
+    state = %State{state | uploads: Map.delete(state.uploads, upload.upload_id)}
+
+    if upload.touch? and state.queue != [] do
+      Process.send_after(
+        self(),
+        :touch_gap_over,
+        Application.get_env(:trenino, :upload_touch_gap_ms, @touch_gap_ms)
+      )
+
+      %State{state | touch_gap?: true}
+    else
+      state
+    end
+  end
+
+  defp start_next_queued(%State{queue: []} = state), do: state
+
+  defp start_next_queued(%State{queue: [upload_id | rest]} = state) do
+    upload = Map.fetch!(state.uploads, upload_id)
+    state = %State{state | queue: rest}
+
+    with {:ok, file} <-
+           Firmware.get_firmware_file(upload.firmware_file_id, preload: [:firmware_release]),
+         :ok <- verify_firmware_downloaded(file),
+         {:ok, running} <- launch(upload, file) do
+      put_upload(state, running)
+    else
+      {:error, reason} ->
+        Logger.warning("Queued firmware upload #{upload_id} could not start: #{inspect(reason)}")
+        broadcast({:upload_failed, upload_id, reason, Uploader.error_message(reason)})
+        start_next_queued(%State{state | uploads: Map.delete(state.uploads, upload_id)})
+    end
+  end
+
+  defp launch(upload, %FirmwareFile{} = file) do
+    %{upload_id: upload_id, port: port, environment: environment} = upload
+
+    with {:ok, release_token} <- Connection.request_upload_access(port) do
       # Create history entry
       {:ok, _history} =
         Firmware.create_upload_history(%{
           upload_id: upload_id,
           port: port,
           board_type: environment,
-          firmware_file_id: firmware_file_id
+          firmware_file_id: upload.firmware_file_id
         })
 
       # Start the upload task without a link so killing it on cancel
@@ -217,21 +361,18 @@ defmodule Trenino.Firmware.UploadManager do
       # Schedule timeout
       Process.send_after(self(), {:upload_timeout, upload_id}, @upload_timeout_ms)
 
-      upload_info = %{
-        upload_id: upload_id,
-        port: port,
-        environment: environment,
-        firmware_file_id: firmware_file_id,
-        task_ref: task.ref,
-        task_pid: task.pid,
-        release_token: release_token,
-        started_at: System.monotonic_time(:millisecond)
-      }
-
       broadcast({:upload_started, upload_id, port, environment})
       Logger.info("Started firmware upload #{upload_id} to #{port} (environment: #{environment})")
 
-      {:ok, upload_info}
+      {:ok,
+       %{
+         upload
+         | status: :running,
+           task_ref: task.ref,
+           task_pid: task.pid,
+           release_token: release_token,
+           started_at: System.monotonic_time(:millisecond)
+       }}
     end
   end
 
@@ -248,7 +389,7 @@ defmodule Trenino.Firmware.UploadManager do
     if FilePath.downloaded?(file), do: :ok, else: {:error, :firmware_not_downloaded}
   end
 
-  defp do_cancel_upload(upload) do
+  defp do_cancel_upload(upload, reason \\ :cancelled, message \\ "Upload cancelled by user") do
     # Kill the task process (and the avrdude Port linked to it) before
     # demonitoring so the :DOWN message is flushed cleanly from the mailbox.
     if upload.task_pid, do: Process.exit(upload.task_pid, :kill)
@@ -263,8 +404,8 @@ defmodule Trenino.Firmware.UploadManager do
       _ -> :ok
     end
 
-    broadcast({:upload_failed, upload.upload_id, :cancelled, "Upload cancelled by user"})
-    Logger.info("Cancelled firmware upload #{upload.upload_id}")
+    broadcast({:upload_failed, upload.upload_id, reason, message})
+    Logger.info("Stopped firmware upload #{upload.upload_id} (#{reason})")
   end
 
   defp handle_upload_result(upload, {:ok, %{duration_ms: duration_ms, output: output}}) do

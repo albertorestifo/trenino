@@ -125,7 +125,7 @@ defmodule Trenino.Firmware.UploadManagerTest do
                UploadManager.start_upload("COM3", "uno", firmware_file.id)
 
       assert Process.whereis(UploadManager) == manager_pid
-      assert UploadManager.current_upload() == nil
+      assert UploadManager.current_uploads() == []
     end
 
     # Connection.request_upload_access can take its whole 5s call timeout
@@ -138,8 +138,8 @@ defmodule Trenino.Firmware.UploadManagerTest do
 
       # Leave no upload running for the next test if this one fails.
       on_exit(fn ->
-        with %{upload_id: id} <- UploadManager.current_upload(),
-             do: UploadManager.cancel_upload(id)
+        for %{upload_id: id} <- UploadManager.current_uploads(),
+            do: UploadManager.cancel_upload(id)
       end)
 
       stub(Connection, :request_upload_access, fn ^port ->

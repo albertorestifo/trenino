@@ -8,7 +8,7 @@ defmodule Trenino.Firmware.Uploader do
 
   require Logger
 
-  alias Trenino.Firmware.{Avrdude, AvrdudeRunner, DeviceRegistry}
+  alias Trenino.Firmware.{Avrdude, AvrdudeRunner, BoardDetection, DeviceRegistry}
   alias Trenino.Serial.Connection
 
   @type progress_callback :: (integer(), String.t() -> any())
@@ -230,7 +230,7 @@ defmodule Trenino.Firmware.Uploader do
 
     ports_before =
       case get_available_ports() do
-        {:ok, ports} -> ports
+        {:ok, ports, _infos} -> ports
         :error -> :unknown
       end
 
@@ -267,15 +267,33 @@ defmodule Trenino.Firmware.Uploader do
       # where the original port is gone becomes the baseline, so only ports
       # appearing after it count as new. A bootloader port already visible in
       # that poll is not detected, which fails safe.
-      {:ok, ports_after} when ports_before == :unknown ->
+      {:ok, ports_after, infos} when ports_before == :unknown ->
         if original_port in ports_after do
-          check_bootloader_ports(original_port, :unknown, ports_after, seen_gone?, touched_at)
+          check_bootloader_ports(
+            original_port,
+            :unknown,
+            {ports_after, infos},
+            seen_gone?,
+            touched_at
+          )
         else
-          check_bootloader_ports(original_port, ports_after, ports_after, true, touched_at)
+          check_bootloader_ports(
+            original_port,
+            ports_after,
+            {ports_after, infos},
+            true,
+            touched_at
+          )
         end
 
-      {:ok, ports_after} ->
-        check_bootloader_ports(original_port, ports_before, ports_after, seen_gone?, touched_at)
+      {:ok, ports_after, infos} ->
+        check_bootloader_ports(
+          original_port,
+          ports_before,
+          {ports_after, infos},
+          seen_gone?,
+          touched_at
+        )
 
       # Enumeration failed this round: retry without drawing conclusions about
       # which ports came or went.
@@ -289,8 +307,19 @@ defmodule Trenino.Firmware.Uploader do
     end
   end
 
-  defp check_bootloader_ports(original_port, ports_before, ports_after, seen_gone?, touched_at) do
-    new_ports = new_ports(ports_before, ports_after) -- [original_port]
+  defp check_bootloader_ports(
+         original_port,
+         ports_before,
+         {ports_after, infos},
+         seen_gone?,
+         touched_at
+       ) do
+    new_ports =
+      ports_before
+      |> new_ports(ports_after)
+      |> Kernel.--([original_port])
+      |> bootloader_candidates(infos)
+
     original_present? = original_port in ports_after
     elapsed_ms = System.monotonic_time(:millisecond) - touched_at
 
@@ -322,6 +351,22 @@ defmodule Trenino.Firmware.Uploader do
     end
   end
 
+  # Another board can appear while this one is waiting for its bootloader: a
+  # board flashed just before re-enumerates running its new sketch. When the
+  # USB ids are listed, a new port that is a known bootloader wins, and one
+  # whose id names a running sketch is never taken for the bootloader.
+  defp bootloader_candidates(new_ports, infos) do
+    case Enum.filter(new_ports, &Connection.bootloader_port?(Map.get(infos, &1))) do
+      [] ->
+        Enum.reject(new_ports, fn port ->
+          infos |> Map.get(port) |> BoardDetection.usb_ids() |> BoardDetection.from_usb_ids()
+        end)
+
+      bootloaders ->
+        bootloaders
+    end
+  end
+
   # Without a baseline yet (see poll_for_bootloader_port/4), every port would
   # look new, so only the original port is considered.
   defp new_ports(:unknown, _ports_after), do: []
@@ -346,7 +391,7 @@ defmodule Trenino.Firmware.Uploader do
   defp get_available_ports do
     case Connection.list_ports() do
       {:ok, ports} ->
-        {:ok, ports |> Map.keys() |> Enum.sort()}
+        {:ok, ports |> Map.keys() |> Enum.sort(), ports}
 
       {:error, error} ->
         Logger.warning("Could not list serial ports: #{Exception.message(error)}")

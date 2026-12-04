@@ -25,6 +25,10 @@ defmodule Trenino.Serial.Discovery do
 
   @max_attempts 5
   @attempt_timeout_ms 1_000
+  # The first attempts ask the firmware to report its board. All firmware
+  # since May 2026 ignores the extra byte; the later attempts send the plain
+  # request in case an older image rejects it.
+  @board_attempts 3
 
   @spec discover(pid()) :: {:ok, Protocol.IdentityResponse.t()} | {:error, term()}
   def discover(uart_pid) do
@@ -44,7 +48,11 @@ defmodule Trenino.Serial.Discovery do
   defp send_and_wait_for_response(_uart_pid, @max_attempts), do: {:error, :no_valid_response}
 
   defp send_and_wait_for_response(uart_pid, attempt) do
-    identity_request = %Protocol.IdentityRequest{request_id: :erlang.unique_integer([:positive])}
+    identity_request = %Protocol.IdentityRequest{
+      request_id: :erlang.unique_integer([:positive]),
+      report_board: attempt < @board_attempts
+    }
+
     Logger.debug("[Discovery] Attempt #{attempt + 1}: Sending identity request")
 
     deadline = System.monotonic_time(:millisecond) + @attempt_timeout_ms

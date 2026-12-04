@@ -278,5 +278,74 @@ defmodule Trenino.Firmware.UploadFlowTest do
 
       assert {:ok, _} = Uploader.upload("COM5", "micro", hex_file)
     end
+
+    # Update all flashes boards one after another: the board flashed just
+    # before can re-enumerate running its new sketch while this one waits for
+    # its bootloader. That port must not be taken for the bootloader.
+    test "skips a new port whose USB id is a running sketch and takes the bootloader", %{
+      hex_file: hex_file
+    } do
+      {:ok, mock_uart} = Agent.start_link(fn -> :ok end)
+      {:ok, enum_agent} = Agent.start_link(fn -> 0 end)
+
+      on_exit(fn ->
+        if Process.alive?(mock_uart), do: Agent.stop(mock_uart)
+        if Process.alive?(enum_agent), do: Agent.stop(enum_agent)
+      end)
+
+      stub(Circuits.UART, :start_link, fn -> {:ok, mock_uart} end)
+      stub(Circuits.UART, :open, fn ^mock_uart, "COM5", [speed: 1200] -> :ok end)
+      stub(Circuits.UART, :close, fn ^mock_uart -> :ok end)
+
+      sketch = %{vendor_id: 0x1B4F, product_id: 0x9206}
+      bootloader = %{vendor_id: 0x1B4F, product_id: 0x9205}
+
+      stub(Circuits.UART, :enumerate, fn ->
+        case Agent.get_and_update(enum_agent, fn n -> {n, n + 1} end) do
+          0 -> %{"COM5" => sketch}
+          # The other board's sketch port appears first
+          1 -> %{"COM9" => sketch}
+          2 -> %{"COM9" => sketch}
+          _ -> %{"COM9" => sketch, "COM7" => bootloader}
+        end
+      end)
+
+      stub(AvrdudeRunner, :run, fn _path, args, _cb ->
+        assert "COM7" in args
+        refute "COM9" in args
+        {:ok, AvrdudeFixtures.successful_upload()}
+      end)
+
+      assert {:ok, _} = Uploader.upload("COM5", "micro", hex_file)
+    end
+
+    test "prefers a new bootloader port over other new ports", %{hex_file: hex_file} do
+      {:ok, mock_uart} = Agent.start_link(fn -> :ok end)
+      {:ok, enum_agent} = Agent.start_link(fn -> 0 end)
+
+      on_exit(fn ->
+        if Process.alive?(mock_uart), do: Agent.stop(mock_uart)
+        if Process.alive?(enum_agent), do: Agent.stop(enum_agent)
+      end)
+
+      stub(Circuits.UART, :start_link, fn -> {:ok, mock_uart} end)
+      stub(Circuits.UART, :open, fn ^mock_uart, "COM5", [speed: 1200] -> :ok end)
+      stub(Circuits.UART, :close, fn ^mock_uart -> :ok end)
+
+      stub(Circuits.UART, :enumerate, fn ->
+        case Agent.get_and_update(enum_agent, fn n -> {n, n + 1} end) do
+          0 -> %{"COM5" => %{}}
+          # COM9 is unlisted (no USB ids); COM3 is the Micro bootloader
+          _ -> %{"COM3" => %{vendor_id: 0x2341, product_id: 0x0037}, "COM9" => %{}}
+        end
+      end)
+
+      stub(AvrdudeRunner, :run, fn _path, args, _cb ->
+        assert "COM3" in args
+        {:ok, AvrdudeFixtures.successful_upload()}
+      end)
+
+      assert {:ok, _} = Uploader.upload("COM5", "micro", hex_file)
+    end
   end
 end

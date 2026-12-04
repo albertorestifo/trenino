@@ -145,6 +145,42 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       assert :ok = Connection.release_upload_access("COM9", token)
       assert {:monitors, ^before} = Process.info(pid, :monitors)
     end
+
+    test "grants several ports at once, but each port only once" do
+      start_connection()
+
+      assert {:ok, token_a} = Connection.request_upload_access("COM8")
+      assert {:ok, token_b} = Connection.request_upload_access("COM9")
+      assert {:error, :upload_in_progress} = Connection.request_upload_access("COM9")
+
+      assert :ok = Connection.release_upload_access("COM8", token_a)
+      # Releasing one port leaves the other reserved for its owner.
+      assert {:error, :upload_in_progress} = Connection.request_upload_access("COM9")
+      assert :ok = Connection.release_upload_access("COM9", token_b)
+    end
+
+    test "an owner exiting releases only its own port" do
+      start_connection()
+      test_pid = self()
+
+      owner =
+        spawn(fn ->
+          send(test_pid, {:requested, Connection.request_upload_access("COM8")})
+        end)
+
+      owner_ref = Process.monitor(owner)
+      assert {:ok, token_b} = Connection.request_upload_access("COM9")
+      assert_receive {:requested, {:ok, _token}}, 1_000
+      assert_receive {:DOWN, ^owner_ref, :process, ^owner, _}, 1_000
+
+      capture_log(fn ->
+        assert {:ok, token_a} = Connection.request_upload_access("COM8")
+        assert :ok = Connection.release_upload_access("COM8", token_a)
+      end)
+
+      assert {:error, :upload_in_progress} = Connection.request_upload_access("COM9")
+      assert :ok = Connection.release_upload_access("COM9", token_b)
+    end
   end
 
   describe "cleanup after disconnect" do

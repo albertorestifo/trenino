@@ -13,14 +13,16 @@ defmodule Trenino.Serial.DiscoveryTest do
   # results returned by UART.read/2; once exhausted, reads time out (`<<>>`).
   # Returns the discovery result and the number of identity requests written.
   defp run_discovery(reads) do
-    {:ok, agent} = Agent.start_link(fn -> %{reads: reads, writes: 0, read_timeouts: []} end)
+    {:ok, agent} =
+      Agent.start_link(fn -> %{reads: reads, writes: 0, sent: [], read_timeouts: []} end)
+
     uart = self()
 
     stub(UART, :flush, fn ^uart, :receive -> :ok end)
     stub(UART, :drain, fn ^uart -> :ok end)
 
-    stub(UART, :write, fn ^uart, _data ->
-      Agent.update(agent, &%{&1 | writes: &1.writes + 1})
+    stub(UART, :write, fn ^uart, data ->
+      Agent.update(agent, &%{&1 | writes: &1.writes + 1, sent: &1.sent ++ [data]})
     end)
 
     stub(UART, :read, fn ^uart, timeout ->
@@ -85,6 +87,19 @@ defmodule Trenino.Serial.DiscoveryTest do
 
       assert {:error, :no_valid_response} = result
       assert stats.writes == 5
+    end
+
+    test "asks for the board on the first attempts, then sends the plain request" do
+      {_result, stats} = run_discovery([])
+
+      assert [6, 6, 6, 5, 5] = Enum.map(stats.sent, &byte_size/1)
+      assert <<0x00, _id::32, 0x01>> = hd(stats.sent)
+    end
+
+    test "returns the board the device reports" do
+      {result, _stats} = run_discovery([frame(%IdentityResponse{@identity | board: :micro})])
+
+      assert {:ok, %IdentityResponse{board: :micro}} = result
     end
 
     test "never waits longer than one second per read" do

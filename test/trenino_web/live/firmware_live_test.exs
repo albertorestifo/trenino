@@ -7,6 +7,7 @@ defmodule TreninoWeb.FirmwareLiveTest do
   alias Trenino.Firmware
   alias Trenino.Firmware.FilePath
   alias Trenino.Serial.Connection
+  alias Trenino.Serial.Connection.DeviceConnection
 
   setup :set_mimic_global
 
@@ -54,5 +55,115 @@ defmodule TreninoWeb.FirmwareLiveTest do
 
     refute log =~ "could not start"
     assert Process.alive?(view.pid)
+  end
+
+  describe "devices with a known board" do
+    setup do
+      Trenino.DataCase.load_test_devices()
+      stub(Trenino.Firmware.Avrdude, :executable_path, fn -> {:ok, "/fake/avrdude"} end)
+      stub(Trenino.Firmware.Avrdude, :conf_path, fn -> {:error, :not_found} end)
+
+      test_pid = self()
+
+      stub(Trenino.Firmware.AvrdudeRunner, :run, fn _path, args, _cb ->
+        port = Enum.at(args, Enum.find_index(args, &(&1 == "-P")) + 1)
+        send(test_pid, {:avrdude_running, port, self()})
+
+        receive do
+          :finish -> {:ok, Trenino.AvrdudeFixtures.successful_upload()}
+        end
+      end)
+
+      Firmware.subscribe_uploads()
+      :ok
+    end
+
+    defp device(port, attrs) do
+      struct!(
+        %DeviceConnection{port: port, status: :connected, device_version: "3.5.0"},
+        attrs
+      )
+    end
+
+    defp show_devices(view, devices) do
+      send(view.pid, {:devices_updated, devices})
+      render(view)
+    end
+
+    test "lists outdated devices with their board and updates one without asking", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+
+      html =
+        show_devices(view, [
+          device("COM3", board: "uno", board_source: :device),
+          device("COM4", board: nil)
+        ])
+
+      assert html =~ "Your Devices"
+      assert html =~ "Arduino Uno"
+      assert html =~ "Update to v99.0.0"
+      assert html =~ "Board not known yet"
+      assert html =~ "Choose board and update"
+      # Only one device can be updated without a question.
+      refute has_element?(view, "#update-all-devices")
+
+      view |> element(~s{button[phx-value-port="COM3"]}) |> render_click()
+
+      assert_receive {:avrdude_running, "COM3", runner}, 2_000
+      refute has_element?(view, "#environment-selection-form")
+      send(runner, :finish)
+      assert_receive {:upload_completed, _, _}, 2_000
+    end
+
+    test "a device with an unknown board opens the upload modal on its port", %{conn: conn} do
+      stub(Connection, :enumerate_ports, fn -> ["COM4"] end)
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM4", board: nil)])
+
+      view |> element(~s{button[phx-value-port="COM4"]}) |> render_click()
+
+      assert has_element?(view, "#environment-selection-form")
+      refute_receive {:avrdude_running, _, _}, 100
+    end
+
+    test "update all starts every outdated device whose board is known", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+
+      show_devices(view, [
+        device("COM3", board: "uno", board_source: :device),
+        device("COM5", board: "uno", board_source: :usb),
+        device("COM6", board: "uno", device_version: "99.0.0"),
+        device("COM7", board: nil)
+      ])
+
+      assert view |> element("#update-all-devices") |> render() =~ "Update all (2)"
+      assert render(view) =~ "One device needs its board chosen first"
+
+      view |> element("#update-all-devices") |> render_click()
+
+      assert_receive {:avrdude_running, "COM3", runner_a}, 2_000
+      assert_receive {:avrdude_running, "COM5", runner_b}, 2_000
+      refute_receive {:avrdude_running, _, _}, 100
+
+      send(runner_a, :finish)
+      send(runner_b, :finish)
+      assert_receive {:upload_completed, _, _}, 2_000
+      assert_receive {:upload_completed, _, _}, 2_000
+    end
+
+    test "the upload modal shows the detected board instead of asking", %{conn: conn} do
+      stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
+      {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
+      show_devices(view, [device("COM3", board: "uno", board_source: :usb)])
+
+      assert has_element?(view, "#detected-board", "Arduino Uno")
+      assert has_element?(view, "#detected-board", "USB id")
+      refute has_element?(view, "#environment-selection-form")
+
+      view |> element("#detected-board button", "Change") |> render_click()
+      assert has_element?(view, "#environment-selection-form")
+    end
   end
 end
