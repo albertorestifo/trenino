@@ -136,6 +136,9 @@ defmodule TreninoWeb.FirmwareLive do
     entry = %{
       port: port,
       environment: environment,
+      # Which device this is, taken while it is still connected: by the time
+      # an upload fails its port has already dropped off the device list.
+      device: device_key(socket.assigns.nav_devices, port),
       status: status,
       percent: 0,
       message:
@@ -188,10 +191,10 @@ defmodule TreninoWeb.FirmwareLive do
         socket.assigns.show_upload_modal and socket.assigns.selected_port == entry.port ->
           socket
           |> assign(:upload_error, message)
-          |> put_device_error(entry.port, message)
+          |> put_device_error(entry.port, message, entry.device)
 
         true ->
-          put_device_error(socket, entry.port, message)
+          put_device_error(socket, entry.port, message, entry.device)
       end
 
     {:noreply, socket}
@@ -447,25 +450,41 @@ defmodule TreninoWeb.FirmwareLive do
   # An error is shown on its port until an update starts there or a different
   # device connects on it. A flashed port drops off the device list and only
   # comes back once every running upload has ended, so a port missing from
-  # the list does not clear its error.
-  defp put_device_error(socket, port, message) do
-    error = %{message: message, device: device_key(socket.assigns.nav_devices, port)}
-    update(socket, :device_errors, &Map.put(&1, port, error))
+  # the list does not clear its error. An error recorded without knowing the
+  # device belongs to the first device that connects on the port.
+  defp put_device_error(socket, port, message, device \\ :current) do
+    device = if device == :current, do: device_key(socket.assigns.nav_devices, port), else: device
+    update(socket, :device_errors, &Map.put(&1, port, %{message: message, device: device}))
   end
 
   defp drop_errors_of_other_devices(errors, devices) do
-    Map.reject(errors, fn {port, %{device: key}} ->
-      current = device_key(devices, port)
-      key != nil and current != nil and current != key
+    errors
+    |> Enum.flat_map(fn {port, %{device: key} = error} ->
+      case device_key(devices, port) do
+        nil -> [{port, error}]
+        current when key == nil -> [{port, %{error | device: current}}]
+        ^key -> [{port, error}]
+        _other_device -> []
+      end
     end)
+    |> Map.new()
   end
 
+  # Identifies a device by its configuration; the board only when it has
+  # none, since a board guessed from the USB id can change once the device
+  # reports its own.
   defp device_key(devices, port) do
     case Enum.find(devices, &(&1.port == port and &1.status == :connected)) do
-      %{board: board, device_config_id: config_id} when board != nil or config_id != nil ->
-        {board, config_id}
+      %{device_config_id: config_id} when is_integer(config_id) and config_id != 0 ->
+        {:config, config_id}
 
-      _ ->
+      %{board: board} when is_binary(board) ->
+        {:board, board}
+
+      %{} ->
+        {:port, port}
+
+      nil ->
         nil
     end
   end
@@ -474,6 +493,7 @@ defmodule TreninoWeb.FirmwareLive do
     %{
       port: upload.port,
       environment: upload.environment,
+      device: nil,
       status: upload.status,
       percent: 0,
       message:
