@@ -19,6 +19,10 @@ defmodule Trenino.Firmware.UploadManagerParallelTest do
     # with the original port.
     stub(Circuits.UART, :start_link, fn -> {:error, :test} end)
     start_supervised!(Connection)
+    # A fresh manager: a pause or queue left by another test would hold
+    # touch uploads back.
+    :ok = Supervisor.terminate_child(Trenino.Supervisor, UploadManager)
+    {:ok, _} = Supervisor.restart_child(Trenino.Supervisor, UploadManager)
     stub(Trenino.Firmware.Avrdude, :executable_path, fn -> {:ok, "/fake/avrdude"} end)
     stub(Trenino.Firmware.Avrdude, :conf_path, fn -> {:error, :not_found} end)
     load_test_devices()

@@ -222,13 +222,26 @@ defmodule TreninoWeb.FirmwareLiveTest do
     } do
       {:ok, view, _html} = live(conn, ~p"/firmware")
       show_devices(view, [device("COM3", board: "uno")])
-      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
-      # Real order: Connection releases the port before the failure arrives.
+      # Real order: the port is reserved before the start event, and
+      # released before the failure arrives.
       show_devices(view, [device("COM3", board: "uno", status: :uploading)])
+      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
       show_devices(view, [])
       send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
 
       assert show_devices(view, [device("COM3", board: "uno")]) =~ "Wrong board"
+      refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
+    end
+
+    test "a queued update keeps the device it was queued for", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM3", board: "uno")])
+      send(view.pid, {:upload_queued, "u1", "COM3", "uno"})
+      show_devices(view, [device("COM3", board: "uno", status: :uploading)])
+      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
+      show_devices(view, [])
+      send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
+
       refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
     end
 
