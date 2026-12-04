@@ -217,6 +217,21 @@ defmodule TreninoWeb.FirmwareLiveTest do
       refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
     end
 
+    test "an error recorded after the port dropped off still leaves with the device", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM3", board: "uno")])
+      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
+      # Real order: Connection releases the port before the failure arrives.
+      show_devices(view, [device("COM3", board: "uno", status: :uploading)])
+      show_devices(view, [])
+      send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
+
+      assert show_devices(view, [device("COM3", board: "uno")]) =~ "Wrong board"
+      refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
+    end
+
     test "the modal does not offer another board's image for a known board", %{conn: conn} do
       stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
       {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
