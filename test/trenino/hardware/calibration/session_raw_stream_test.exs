@@ -5,6 +5,7 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
 
   alias Trenino.Hardware
   alias Trenino.Hardware.AnalogFilter.Measurement
+  alias Trenino.Hardware.Calibration.Calculator
   alias Trenino.Hardware.Calibration.Session
   alias Trenino.Hardware.Input
   alias Trenino.Hardware.Input.Calibration
@@ -317,6 +318,72 @@ defmodule Trenino.Hardware.Calibration.SessionRawStreamTest do
     refute cal.has_rollover
     assert cal.min_value == 101
     assert cal.max_value == 899
+  end
+
+  describe "a lever whose travel crosses the 1023/0 wrap" do
+    # Min at 252, travelling down through 0 to max at 995: 281 counts.
+    defp calibrate_across_wrap(device, port, sweep) do
+      input = adc_input(device)
+      pid = start(input, port)
+      through_noise_check(pid, port, 3, 252)
+
+      samples(pid, port, 3, List.duplicate(252, 125))
+      :ok = Session.advance_step(pid)
+      samples(pid, port, 3, sweep)
+      :ok = Session.advance_step(pid)
+      samples(pid, port, 3, List.duplicate(995, 125))
+      :ok = Session.advance_step(pid)
+
+      assert_receive {:calibration_result, _session, {:ok, %Calibration{} = cal}}, 1_000
+      cal
+    end
+
+    defp assert_wrapped_calibration(%Calibration{} = cal) do
+      assert cal.is_inverted
+      assert cal.has_rollover
+      assert cal.min_value == 251
+      assert cal.max_value == 996
+      assert Calculator.total_travel(cal) == 279
+
+      # Monotonic through the wrap: 0 and 1023 are one count apart.
+      assert Calculator.normalize(251, cal) == 0
+      assert Calculator.normalize(0, cal) == 251
+      assert Calculator.normalize(1023, cal) == 252
+      assert Calculator.normalize(996, cal) == 279
+    end
+
+    test "with a clean jump", %{device: device, port: port} do
+      cal =
+        calibrate_across_wrap(
+          device,
+          port,
+          Enum.to_list(252..0//-1) ++ Enum.to_list(1023..995//-1)
+        )
+
+      assert_wrapped_calibration(cal)
+    end
+
+    test "crossed in several steps, as a sensor sampled mid-transition reads it", %{
+      device: device,
+      port: port
+    } do
+      sweep = Enum.to_list(252..0//-1) ++ [380, 640, 870] ++ Enum.to_list(1023..995//-1)
+      cal = calibrate_across_wrap(device, port, sweep)
+      assert_wrapped_calibration(cal)
+    end
+
+    test "with a floating stretch at the wrap", %{device: device, port: port} do
+      floating = for i <- 1..40, do: 300 + rem(i * 157, 680)
+      sweep = Enum.to_list(252..0//-1) ++ floating ++ Enum.to_list(1023..995//-1)
+      cal = calibrate_across_wrap(device, port, sweep)
+      assert_wrapped_calibration(cal)
+    end
+
+    test "swept there and back", %{device: device, port: port} do
+      across = Enum.to_list(252..0//-1) ++ [500] ++ Enum.to_list(1023..995//-1)
+      cal = calibrate_across_wrap(device, port, across ++ Enum.reverse(across) ++ across)
+      assert_wrapped_calibration(cal)
+    end
   end
 
   test "stops when its owner goes away", %{device: device, port: port} do

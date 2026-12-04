@@ -104,6 +104,11 @@ defmodule Trenino.Hardware.Calibration.Session do
   # filtered reports of older firmware did, so direction and rollover detection see
   # movement rather than tick-to-tick noise.
   @raw_sweep_dead_zone 2
+  # Deciding which arc between the two ends a sweep travelled: sweep samples within this
+  # many counts of an end count for neither arc, and coverage is counted in buckets of
+  # this many counts.
+  @arc_end_margin 8
+  @arc_bucket 8
 
   defmodule State do
     @moduledoc false
@@ -787,6 +792,7 @@ defmodule Trenino.Hardware.Calibration.Session do
             hold_end(state.min_samples, n),
             hold_end(state.max_samples, n),
             sweep,
+            state.sweep_samples,
             n
           )
 
@@ -855,23 +861,59 @@ defmodule Trenino.Hardware.Calibration.Session do
   #
   # - An end on the wrap means the travel only touches the wrap there: no rollover, and
   #   that end is the edge of the range on the side of the other end.
-  # - Otherwise a rollover the sweep saw is kept, with its direction (as before).
-  # - Otherwise the direction comes from the two ends, which a sweep that went there
-  #   and back cannot confuse.
-  defp linear_analysis({:on_wrap, _min_end}, {:inside, max_end}, _sweep, n),
+  # - Otherwise the travel is whichever of the two arcs between the ends the sweep
+  #   covered: the direct one, or the one through the wrap. A sensor sampled while its
+  #   output falls from 1023 to 0 reads values in between, so the wrap need not show as
+  #   one big jump. The direction follows from the ends and the arc, which a sweep that
+  #   went there and back cannot confuse.
+  # - With no evidence either way, a rollover the sweep saw is kept, with its direction.
+  defp linear_analysis({:on_wrap, _min_end}, {:inside, max_end}, _sweep, _samples, n),
     do: no_rollover(edge_towards(max_end, n), max_end)
 
-  defp linear_analysis({:inside, min_end}, {:on_wrap, _max_end}, _sweep, n),
+  defp linear_analysis({:inside, min_end}, {:on_wrap, _max_end}, _sweep, _samples, n),
     do: no_rollover(min_end, edge_towards(min_end, n))
 
-  defp linear_analysis({_, min_end}, {_, max_end}, %Analysis{rollover: true} = sweep, _n),
-    do: {min_end, max_end, sweep}
-
-  defp linear_analysis({_, min_end}, {_, max_end}, %Analysis{}, _n),
-    do: no_rollover(min_end, max_end)
+  defp linear_analysis({_, min_end}, {_, max_end}, %Analysis{} = sweep, samples, n) do
+    case travelled_arc(samples, min_end, max_end, n) do
+      :direct -> no_rollover(min_end, max_end)
+      :wrapped -> {min_end, max_end, %Analysis{inverted: min_end < max_end, rollover: true}}
+      :unknown when sweep.rollover -> {min_end, max_end, sweep}
+      :unknown -> no_rollover(min_end, max_end)
+    end
+  end
 
   defp no_rollover(min_end, max_end),
     do: {min_end, max_end, %Analysis{inverted: max_end < min_end, rollover: false}}
+
+  # Which arc between the two ends the sweep travelled: the share of each arc's buckets
+  # the sweep visited. Buckets, not sample counts: the sweep keeps every moving sample, so
+  # a noisy or floating stretch would outvote real travel. Samples near either end
+  # (overshoot, the holds) count for neither arc.
+  defp travelled_arc(samples, min_end, max_end, n) do
+    {lo, hi} = Enum.min_max([min_end, max_end])
+    m = @arc_end_margin
+
+    {direct, wrapped} =
+      samples
+      |> Enum.reject(&(abs(&1 - lo) <= m or abs(&1 - hi) <= m))
+      |> Enum.split_with(&(&1 > lo and &1 < hi))
+
+    direct = arc_coverage(direct, hi - lo - 2 * m)
+    wrapped = arc_coverage(wrapped, n - (hi - lo) - 2 * m)
+
+    cond do
+      direct > wrapped -> :direct
+      wrapped > direct -> :wrapped
+      true -> :unknown
+    end
+  end
+
+  defp arc_coverage(_samples, length) when length <= 0, do: 0.0
+
+  defp arc_coverage(samples, length) do
+    visited = samples |> Enum.map(&div(&1, @arc_bucket)) |> Enum.uniq() |> length()
+    visited / max(1, div(length, @arc_bucket))
+  end
 
   # Where an end on the wrap lies for a travel that does not cross it: 0 when the other
   # end is in the lower half of the range, the top of the range otherwise. Both ends on
