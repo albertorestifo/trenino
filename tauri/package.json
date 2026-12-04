@@ -1,6 +1,6 @@
 {
   "name": "trenino-desktop",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "private": true,
   "scripts": {
     "tauri": "tauri"
