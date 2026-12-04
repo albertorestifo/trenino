@@ -921,6 +921,8 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       wait_until_released(port, 3)
       value(port, 3, 1023)
       refute_receive {:input_value_updated, ^port, 3, 1023}
+      # Let the check finish here, so no timer outlives the test.
+      assert_receive {:input_faults_changed, ^port, %{3 => _}}, 1_000
     end
 
     test "a fault puts consumers back where the lever was before the ramp", %{port: port} do
@@ -1003,6 +1005,7 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       calibrated_input(port, 3)
       value(port, 3, 1023)
       refute_receive {:input_value_updated, ^port, 3, 1023}
+      assert_receive {:input_faults_changed, ^port, %{3 => _}}, 1_000
     end
 
     test "re-enabling passes the last value at once", %{port: port} do
