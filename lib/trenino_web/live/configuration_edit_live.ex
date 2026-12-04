@@ -19,10 +19,12 @@ defmodule TreninoWeb.ConfigurationEditLive do
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Calibration.Session
   alias Trenino.Hardware.{ConfigId, Device, HT16K33, Input, Matrix, Output}
+  alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias TreninoWeb.ConfigurationEditLive.SensorHealth
   alias TreninoWeb.ConfigurationEditLive.ValueThrottle
+  alias TreninoWeb.InputFaultView
   alias TreninoWeb.MatrixTestWizard
 
   @sensor_check_ms 1_000
@@ -708,6 +710,22 @@ defmodule TreninoWeb.ConfigurationEditLive do
 
   # Calibration
   @impl true
+  def handle_event("reenable_input", %{"pin" => pin}, socket) do
+    with port when is_binary(port) <- socket.assigns.active_port,
+         {pin, ""} <- Integer.parse(pin),
+         :ok <- ConfigurationManager.reenable_input(port, pin) do
+      {:noreply, socket}
+    else
+      _ ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "The input still looks faulty, so it stays disabled. Check its wiring and try again."
+         )}
+    end
+  end
+
   def handle_event("start_calibration", %{"id" => id}, socket) do
     input = Enum.find(socket.assigns.inputs, &(&1.id == String.to_integer(id)))
 
@@ -1482,6 +1500,7 @@ defmodule TreninoWeb.ConfigurationEditLive do
             throttled_pins={@throttled_pins}
             active_port={@active_port}
             unresponsive_pins={@unresponsive_pins}
+            faults={InputFaultView.for_port(assigns[:nav_input_fault_items] || [], @active_port)}
           />
 
           <.matrices_section matrices={@matrices} active_port={@active_port} />

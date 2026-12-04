@@ -10,6 +10,7 @@ defmodule Trenino.Serial.Protocol.Message do
     Heartbeat,
     IdentityRequest,
     IdentityResponse,
+    InputFault,
     InputValue,
     ModuleError,
     RawSample,
@@ -60,6 +61,7 @@ defmodule Trenino.Serial.Protocol.Message do
   def decode(<<0x13, rest::binary>>), do: ZeroGauge.decode_body(rest)
   def decode(<<0x14, rest::binary>>), do: SetRawStream.decode_body(rest)
   def decode(<<0x15, rest::binary>>), do: RawSample.decode_body(rest)
+  def decode(<<0x16, rest::binary>>), do: InputFault.decode_body(rest)
   def decode(<<_unknown, _rest::binary>>), do: {:error, :unknown_message_type}
   def decode(<<>>), do: {:error, :insufficient_data}
   def decode(_), do: {:error, :invalid_input}

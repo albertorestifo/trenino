@@ -11,6 +11,7 @@
     dropdown_open={@nav_dropdown_open}
     scanning={@nav_scanning}
     current_path={@nav_current_path}
+    input_faults={assigns[:nav_input_fault_items] || []}
   />
 
   <TreninoWeb.MCPDetectionHook.detection_modal detection={assigns[:mcp_detection]} />

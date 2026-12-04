@@ -14,9 +14,11 @@ defmodule TreninoWeb.NavHook do
   alias Trenino.Beta
   alias Trenino.Firmware
   alias Trenino.Hardware
+  alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Serial.Connection
   alias Trenino.Simulator
   alias Trenino.Simulator.ConnectionState
+  alias TreninoWeb.InputFaultView
 
   def on_mount(:default, _params, _session, socket) do
     if connected?(socket) do
@@ -24,6 +26,7 @@ defmodule TreninoWeb.NavHook do
       Simulator.subscribe()
       Firmware.subscribe_update_notifications()
       AppVersion.subscribe_update_notifications()
+      ConfigurationManager.subscribe_input_faults()
 
       # Fetch initial state asynchronously to avoid blocking mount
       # when the Connection GenServer is busy with UART operations.
@@ -42,6 +45,8 @@ defmodule TreninoWeb.NavHook do
      |> assign(:nav_dropdown_open, false)
      |> assign(:nav_scanning, false)
      |> assign(:nav_current_path, "/")
+     |> assign(:nav_input_faults, %{})
+     |> assign(:nav_input_fault_items, [])
      |> assign(:beta_gauges, Beta.enabled?(:gauges))
      |> assign(:beta_selectors, Beta.enabled?(:selectors))
      |> assign(:beta_simrail, Beta.enabled?(:simrail))
@@ -84,6 +89,7 @@ defmodule TreninoWeb.NavHook do
 
     {:cont,
      socket
+     |> assign(:nav_input_faults, all_input_faults())
      |> assign_devices(devices)
      |> assign(:nav_simulator_status, simulator_status)
      |> assign(:nav_firmware_update, format_update_status(firmware_update_status))
@@ -93,6 +99,16 @@ defmodule TreninoWeb.NavHook do
   # Device update events
   defp handle_info({:devices_updated, devices}, socket) do
     {:cont, assign_devices(socket, devices)}
+  end
+
+  # Halted: pages read @nav_input_faults / @nav_input_fault_items instead.
+  defp handle_info({:input_faults_changed, port, faults}, socket) do
+    all =
+      if faults == %{},
+        do: Map.delete(socket.assigns.nav_input_faults, port),
+        else: Map.put(socket.assigns.nav_input_faults, port, faults)
+
+    {:halt, socket |> assign(:nav_input_faults, all) |> assign_input_fault_items()}
   end
 
   defp handle_info(:scan_complete, socket) do
@@ -142,6 +158,19 @@ defmodule TreninoWeb.NavHook do
     socket
     |> assign(:nav_devices, devices)
     |> assign(:nav_device_names, names)
+    |> assign_input_fault_items()
+  end
+
+  defp all_input_faults do
+    ConfigurationManager.all_input_faults()
+  catch
+    :exit, _ -> %{}
+  end
+
+  defp assign_input_fault_items(socket) do
+    connected = Enum.filter(socket.assigns.nav_devices, &(&1.status == :connected))
+    items = InputFaultView.items(socket.assigns.nav_input_faults, connected)
+    assign(socket, :nav_input_fault_items, items)
   end
 
   defp format_update_status({:update_available, version}) do

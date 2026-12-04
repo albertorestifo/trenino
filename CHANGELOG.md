@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-04
+
+### Added
+
+- Inputs with a wiring fault are disabled for the session and shown, so a loose wire no
+  longer drives a lever on its own. A banner on every page names the input and its
+  controller and links to it; on the configuration page the input says what is wrong,
+  what to check (signal, GND or 5V wire, or the angle sensor's cable) and has a
+  **Re-enable** button (for a disconnected signal wire or sensor, once the signal looks
+  right again).
+  - A calibrated lever whose GND or 5V wire comes off reads the end of the range, past
+    where it was calibrated. Trenino holds those values back, and if they stay there it
+    disables the input and puts the lever back where it was. A lever that really goes a
+    little further than its calibration is let through. Works with every firmware, for
+    levers whose calibration stops short of the ends of the range.
+  - With controller firmware 3.6.0, the controller also reports an analog input whose
+    signal wire is off, and an angle sensor that stops answering.
+
 ## [0.9.4] - 2026-12-03
 
 ### Added
