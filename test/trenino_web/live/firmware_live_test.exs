@@ -233,6 +233,17 @@ defmodule TreninoWeb.FirmwareLiveTest do
       refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
     end
 
+    test "an update of a device that had not identified yet keeps its error", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM3", status: :uploading, board: nil)])
+      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
+      show_devices(view, [])
+      send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
+
+      assert show_devices(view, [device("COM3", board: nil, device_config_id: 7)]) =~
+               "Wrong board"
+    end
+
     test "a queued update keeps the device it was queued for", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/firmware")
       show_devices(view, [device("COM3", board: "uno")])
