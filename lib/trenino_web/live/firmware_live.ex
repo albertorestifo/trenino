@@ -109,13 +109,10 @@ defmodule TreninoWeb.FirmwareLive do
 
   @impl true
   def handle_info({:devices_updated, devices}, socket) do
-    ports = MapSet.new(devices, & &1.port)
-
     {:noreply,
      socket
      |> assign(:nav_devices, devices)
-     # An error belongs to the device that had it, not to the next one on its port.
-     |> update(:device_errors, &Map.filter(&1, fn {port, _} -> MapSet.member?(ports, port) end))
+     |> update(:device_errors, &drop_errors_of_other_devices(&1, devices))
      |> detect_environment()
      |> refresh_serial_ports()}
   end
@@ -191,10 +188,10 @@ defmodule TreninoWeb.FirmwareLive do
         socket.assigns.show_upload_modal and socket.assigns.selected_port == entry.port ->
           socket
           |> assign(:upload_error, message)
-          |> update(:device_errors, &Map.put(&1, entry.port, message))
+          |> put_device_error(entry.port, message)
 
         true ->
-          update(socket, :device_errors, &Map.put(&1, entry.port, message))
+          put_device_error(socket, entry.port, message)
       end
 
     {:noreply, socket}
@@ -419,7 +416,7 @@ defmodule TreninoWeb.FirmwareLive do
         socket
 
       {:error, reason} ->
-        update(socket, :device_errors, &Map.put(&1, plan.port, start_error_message(reason)))
+        put_device_error(socket, plan.port, start_error_message(reason))
     end
   end
 
@@ -446,6 +443,32 @@ defmodule TreninoWeb.FirmwareLive do
 
   defp start_error_message(_reason),
     do: "The upload could not start. Check that the device is still connected, then try again."
+
+  # An error is shown on its port until an update starts there or a different
+  # device connects on it. A flashed port drops off the device list and only
+  # comes back once every running upload has ended, so a port missing from
+  # the list does not clear its error.
+  defp put_device_error(socket, port, message) do
+    error = %{message: message, device: device_key(socket.assigns.nav_devices, port)}
+    update(socket, :device_errors, &Map.put(&1, port, error))
+  end
+
+  defp drop_errors_of_other_devices(errors, devices) do
+    Map.reject(errors, fn {port, %{device: key}} ->
+      current = device_key(devices, port)
+      key != nil and current != nil and current != key
+    end)
+  end
+
+  defp device_key(devices, port) do
+    case Enum.find(devices, &(&1.port == port and &1.status == :connected)) do
+      %{board: board, device_config_id: config_id} when board != nil or config_id != nil ->
+        {board, config_id}
+
+      _ ->
+        nil
+    end
+  end
 
   defp upload_entry(upload) do
     %{
@@ -495,6 +518,17 @@ defmodule TreninoWeb.FirmwareLive do
   # (or clears) with it. A board the user picked is never replaced.
   defp detect_environment(%{assigns: %{show_upload_modal: true, changing_board: false}} = socket) do
     %{selected_release: release, selected_port: port} = socket.assigns
+
+    # While the port is being flashed it drops off the device list; keep the
+    # board the upload uses.
+    if upload_for_port(socket.assigns.active_uploads, port),
+      do: socket,
+      else: fill_detected_environment(socket, release, port)
+  end
+
+  defp detect_environment(socket), do: socket
+
+  defp fill_detected_environment(socket, release, port) do
     %{selected_environment: selected, auto_environment: auto} = socket.assigns
 
     detected =
@@ -509,8 +543,6 @@ defmodule TreninoWeb.FirmwareLive do
       socket
     end
   end
-
-  defp detect_environment(socket), do: socket
 
   defp modal_plan(_assigns, nil, _port), do: nil
   defp modal_plan(_assigns, _release, nil), do: nil
@@ -754,7 +786,7 @@ defmodule TreninoWeb.FirmwareLive do
           name={device_name(@nav_devices, @device_names, plan.port)}
           target_version={@target_release.version}
           upload={upload_for_port(@uploads, plan.port)}
-          error={Map.get(@device_errors, plan.port)}
+          error={get_in(@device_errors, [plan.port, :message])}
         />
       </div>
     </section>
@@ -1011,6 +1043,7 @@ defmodule TreninoWeb.FirmwareLive do
       |> assign(:uploading, uploading)
       |> assign(:progress, progress)
       |> assign(:board_shown, board_shown?)
+      |> assign(:no_firmware, match?(%DeviceUpdate{no_firmware?: true}, assigns.detected))
       |> assign(:no_ports, no_ports)
 
     ~H"""
@@ -1068,6 +1101,22 @@ defmodule TreninoWeb.FirmwareLive do
             </label>
           </form>
 
+          <div
+            :if={@no_firmware && !@changing_board}
+            id="no-firmware-for-board"
+            class="alert alert-soft alert-warning"
+          >
+            <.icon name="hero-exclamation-triangle" class="w-5 h-5" />
+            <div class="text-sm">
+              <p class="font-medium">This device is an {@detected.board_name}</p>
+              <p class="text-base-content">
+                This release has no firmware for it. Choose another release, or
+                <button type="button" phx-click="change_board" class="link">choose the board</button>
+                if the device is something else.
+              </p>
+            </div>
+          </div>
+
           <%!-- Board: shown when known, asked otherwise --%>
           <div :if={@board_shown} id="detected-board" class="form-control">
             <label class="label">
@@ -1089,7 +1138,7 @@ defmodule TreninoWeb.FirmwareLive do
           </div>
 
           <form
-            :if={!@board_shown}
+            :if={!@board_shown and !(@no_firmware and !@changing_board)}
             id="environment-selection-form"
             phx-change="select_environment"
             class="form-control"
@@ -1163,7 +1212,10 @@ defmodule TreninoWeb.FirmwareLive do
           <button
             :if={!@uploading && !@no_ports}
             phx-click="start_upload"
-            disabled={@selected_port == nil or @environment == nil or not @compatible}
+            disabled={
+              @selected_port == nil or @environment == nil or not @compatible or
+                (@no_firmware and not @changing_board)
+            }
             class="btn btn-primary"
           >
             <.icon name="hero-arrow-up-tray" class="w-4 h-4" /> Start Upload
