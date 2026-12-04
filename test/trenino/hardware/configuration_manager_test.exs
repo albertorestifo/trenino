@@ -953,6 +953,33 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       assert_receive {:input_value_updated, ^port, 3, 960}
     end
 
+    test "a check that ends during a calibration does not disable the input", %{port: port} do
+      calibrated_input(port, 3)
+      value(port, 3, 1023)
+      ConfigurationManager.hold_fault_checks(port, 3)
+      refute_receive {:input_faults_changed, ^port, _}, InputFaults.confirm_ms() + 100
+      assert %{} == ConfigurationManager.input_faults(port)
+    end
+
+    test "a calibration hold survives a reconnect", %{port: port} do
+      calibrated_input(port, 3)
+      ConfigurationManager.hold_fault_checks(port, 3)
+      connect(unique_port(), nil)
+      calibrated_input(port, 3)
+      value(port, 3, 1023)
+      assert_receive {:input_value_updated, ^port, 3, 1023}
+    end
+
+    test "re-enabling passes the last value at once", %{port: port} do
+      report(port, 5, :open)
+      report(port, 5, :ok)
+      value(port, 5, 333)
+      refute_received {:input_value_updated, ^port, 5, _}
+      assert :ok = ConfigurationManager.reenable_input(port, 5)
+      assert_receive {:input_value_updated, ^port, 5, 333}
+      assert %{5 => 333} = ConfigurationManager.get_input_values(port)
+    end
+
     test "raw samples of a disabled input are dropped", %{port: port} do
       ConfigurationManager.subscribe_raw_samples(port)
       report(port, 5, :open)

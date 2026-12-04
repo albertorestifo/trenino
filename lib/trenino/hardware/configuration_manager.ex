@@ -67,6 +67,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
     # input_faults: port => wiring faults of its inputs this session (see InputFaults).
     # config_ids: port => config_id of each connected device, to load rail limits.
     # held: {port, pin} => monitors of calibration sessions: no rail checks meanwhile.
+    # Kept across a reconnect (a session outlives a USB blip) until the session ends.
     defstruct in_flight: %{},
               input_values: %{},
               subscribed_ports: MapSet.new(),
@@ -236,9 +237,10 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @impl true
   def handle_call({:reenable_input, port, pin}, _from, %State{} = state) do
     case InputFaults.reenable(Map.get(state.input_faults, port, InputFaults.new()), pin) do
-      {:ok, tracker} ->
+      {:ok, tracker, last} ->
         state = put_tracker(state, port, tracker)
         broadcast_faults(state, port)
+        state = if is_integer(last), do: pass_value(state, port, pin, last), else: state
         {:reply, :ok, state}
 
       {:error, _} = error ->
@@ -403,8 +405,14 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @impl true
   def handle_info({:confirm_input_fault, port, pin, token}, %State{} = state) do
     case Map.fetch(state.input_faults, port) do
-      {:ok, tracker} -> {:noreply, confirm_input_fault(state, port, pin, tracker, token)}
-      :error -> {:noreply, state}
+      # A calibration that started meanwhile wins: its values pass and end the check.
+      {:ok, tracker} ->
+        if Map.has_key?(state.held, {port, pin}),
+          do: {:noreply, state},
+          else: {:noreply, confirm_input_fault(state, port, pin, tracker, token)}
+
+      :error ->
+        {:noreply, state}
     end
   end
 
@@ -639,8 +647,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
     state = %{
       state
       | input_faults: Map.new(kept),
-        config_ids: config_ids,
-        held: drop_holds(state.held, connected_ports)
+        config_ids: config_ids
     }
 
     Enum.each(gone, fn {port, tracker} ->
@@ -648,15 +655,6 @@ defmodule Trenino.Hardware.ConfigurationManager do
     end)
 
     state
-  end
-
-  # Holds of ports that went away end; their monitors are no longer needed.
-  defp drop_holds(held, connected_ports) do
-    {kept, dropped} =
-      Enum.split_with(held, fn {{port, _pin}, _} -> MapSet.member?(connected_ports, port) end)
-
-    Enum.each(dropped, fn {_, refs} -> Enum.each(refs, &Process.demonitor(&1, [:flush])) end)
-    Map.new(kept)
   end
 
   defp maybe_subscribe_to_port(%State{} = state, port) do

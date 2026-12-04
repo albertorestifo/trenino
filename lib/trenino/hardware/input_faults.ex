@@ -34,8 +34,10 @@ defmodule Trenino.Hardware.InputFaults do
   alias Trenino.Hardware.Input.Calibration
 
   @confirm_ms 300
-  # Counts from the end of the ADC range that count as "at the rail".
-  @rail 3
+  # Counts from the end of the ADC range that count as "at the rail". Wide, because the
+  # device's filter can settle a few counts short of the rail (heavy smoothing stops
+  # at 1017-1019); a watched calibration ends at least @margin from it anyway.
+  @rail 50
   # A rail is only watched when the calibrated range stays this far from it.
   @margin 100
   # Counts past a calibrated end that still count as inside the range.
@@ -88,6 +90,7 @@ defmodule Trenino.Hardware.InputFaults do
           faults: %{integer() => Fault.t()},
           suspects: %{integer() => Suspect.t()},
           history: %{integer() => [{integer(), integer()}]},
+          dropped: %{integer() => integer()},
           released: MapSet.t(integer()),
           unwatched: MapSet.t(integer()),
           limits: limits() | nil
@@ -96,6 +99,7 @@ defmodule Trenino.Hardware.InputFaults do
   defstruct faults: %{},
             suspects: %{},
             history: %{},
+            dropped: %{},
             released: MapSet.new(),
             unwatched: MapSet.new(),
             limits: nil
@@ -214,6 +218,8 @@ defmodule Trenino.Hardware.InputFaults do
   # A rail fault looks recovered while the values are inside the range, and not
   # while they are past it.
   defp faulty_value(state, %Fault{} = fault, value) do
+    state = %{state | dropped: Map.put(state.dropped, fault.pin, value)}
+
     if Fault.device_reported?(fault) do
       {:drop, state, false}
     else
@@ -244,7 +250,8 @@ defmodule Trenino.Hardware.InputFaults do
         {:pass, remember(state, pin, value, now)}
 
       zone in [:beyond_high, :beyond_low] and MapSet.member?(state.released, pin) ->
-        {:pass, remember(state, pin, value, now)}
+        # Not remembered: a restore value comes from inside the range.
+        {:pass, state}
 
       true ->
         suspect(state, pin, value, now)
@@ -264,7 +271,7 @@ defmodule Trenino.Hardware.InputFaults do
     end
   end
 
-  # Passed values of watched pins, newest first, for the restore value.
+  # Passed values inside the range of watched pins, newest first, for the restore value.
   defp remember(%__MODULE__{limits: limits} = state, pin, value, now)
        when is_map_key(limits, pin) do
     kept =
@@ -323,29 +330,33 @@ defmodule Trenino.Hardware.InputFaults do
 
   @doc """
   Re-enable an input: a recovered one, or one with a rail fault (whose rails are then
-  no longer watched until the limits are reloaded).
+  no longer watched until the limits are reloaded). Returns the last value dropped
+  while it was disabled, if any.
   """
-  @spec reenable(t(), integer()) :: {:ok, t()} | {:error, :not_faulty | :still_faulty}
+  @spec reenable(t(), integer()) ::
+          {:ok, t(), integer() | nil} | {:error, :not_faulty | :still_faulty}
   def reenable(%__MODULE__{} = state, pin) do
     case Map.fetch(state.faults, pin) do
       {:ok, %Fault{recovered: true}} ->
-        {:ok, %{state | faults: Map.delete(state.faults, pin)}}
+        reenabled(state, pin)
 
       {:ok, %Fault{} = fault} ->
         if Fault.device_reported?(fault) do
           {:error, :still_faulty}
         else
-          {:ok,
-           %{
-             state
-             | faults: Map.delete(state.faults, pin),
-               unwatched: MapSet.put(state.unwatched, pin)
-           }}
+          reenabled(%{state | unwatched: MapSet.put(state.unwatched, pin)}, pin)
         end
 
       :error ->
         {:error, :not_faulty}
     end
+  end
+
+  # Also returns the last value dropped, so it can be used at once: the device only
+  # repeats an unchanged value every 2 s.
+  defp reenabled(state, pin) do
+    {last, dropped} = Map.pop(state.dropped, pin)
+    {:ok, %{state | faults: Map.delete(state.faults, pin), dropped: dropped}, last}
   end
 
   defp put_fault(state, %Fault{pin: pin} = fault) do
@@ -354,6 +365,7 @@ defmodule Trenino.Hardware.InputFaults do
       | faults: Map.put(state.faults, pin, fault),
         suspects: Map.delete(state.suspects, pin),
         history: Map.delete(state.history, pin),
+        dropped: Map.delete(state.dropped, pin),
         released: MapSet.delete(state.released, pin)
     }
   end

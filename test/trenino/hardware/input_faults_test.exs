@@ -24,15 +24,15 @@ defmodule Trenino.Hardware.InputFaultsTest do
 
   describe "rail_limits/1" do
     test "watches the rails the calibrated range stays away from" do
-      assert %{0 => %{lo: 200, hi: 800, low_rail: 3, high_rail: 1020}} =
+      assert %{0 => %{lo: 200, hi: 800, low_rail: 50, high_rail: 973}} =
                InputFaults.rail_limits([adc(0, 200, 800)])
 
-      assert %{0 => %{low_rail: 3, high_rail: 1020}} = InputFaults.rail_limits([adc(0, 800, 200)])
+      assert %{0 => %{low_rail: 50, high_rail: 973}} = InputFaults.rail_limits([adc(0, 800, 200)])
 
-      assert %{0 => %{low_rail: nil, high_rail: 1020}} =
+      assert %{0 => %{low_rail: nil, high_rail: 973}} =
                InputFaults.rail_limits([adc(0, 60, 800)])
 
-      assert %{0 => %{low_rail: 3, high_rail: nil}} = InputFaults.rail_limits([adc(0, 200, 960)])
+      assert %{0 => %{low_rail: 50, high_rail: nil}} = InputFaults.rail_limits([adc(0, 200, 960)])
     end
 
     test "leaves out inputs whose range reaches both rails, uncalibrated, rollover and angle sensors" do
@@ -110,6 +110,24 @@ defmodule Trenino.Hardware.InputFaultsTest do
       assert is_reference(ref)
     end
 
+    test "a heavily smoothed value that settles a few counts short of the rail is a fault" do
+      t = tracker([adc(0, 200, 800)])
+      {:suspect, t, token} = InputFaults.value(t, 0, 900, 0)
+      {:suspect, t, nil} = InputFaults.value(t, 0, 1019, 200)
+      assert {:fault, t, _} = InputFaults.confirm(t, 0, token)
+      assert %{0 => %Fault{reason: :stuck_high}} = InputFaults.faults(t)
+    end
+
+    test "released values past the end are not used as the restore value" do
+      t = tracker([adc(0, 200, 800)])
+      {:pass, t} = InputFaults.value(t, 0, 500, 0)
+      {:suspect, t, token} = InputFaults.value(t, 0, 860, 300)
+      {:release, t, 860} = InputFaults.confirm(t, 0, token)
+      {:pass, t} = InputFaults.value(t, 0, 870, 610)
+      {:suspect, t, token} = InputFaults.value(t, 0, 1023, 620)
+      assert {:fault, _, 500} = InputFaults.confirm(t, 0, token)
+    end
+
     test "a value back in range before the check cancels it" do
       t = tracker([adc(0, 200, 800)])
       {:suspect, t, token} = InputFaults.value(t, 0, 0, 0)
@@ -148,7 +166,7 @@ defmodule Trenino.Hardware.InputFaultsTest do
       t = tracker([adc(0, 200, 800)])
       {:suspect, t, token} = InputFaults.value(t, 0, 1023, 0)
       {:fault, t, _} = InputFaults.confirm(t, 0, token)
-      assert {:ok, t} = InputFaults.reenable(t, 0)
+      assert {:ok, t, nil} = InputFaults.reenable(t, 0)
       assert {:pass, t} = InputFaults.value(t, 0, 1023, 10)
 
       # Until the limits are reloaded.
@@ -167,7 +185,7 @@ defmodule Trenino.Hardware.InputFaultsTest do
       assert %{5 => %Fault{reason: :open, recovered: true}} = InputFaults.faults(t)
       assert {:drop, t, false} = InputFaults.value(t, 5, 400, 0)
 
-      assert {:ok, t} = InputFaults.reenable(t, 5)
+      assert {:ok, t, 400} = InputFaults.reenable(t, 5)
       assert {:pass, _} = InputFaults.value(t, 5, 400, 0)
       assert {:error, :not_faulty} = InputFaults.reenable(t, 5)
     end
