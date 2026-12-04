@@ -807,8 +807,8 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{
-          min_value: 100,
-          max_value: 900,
+          min_value: 200,
+          max_value: 800,
           max_hardware_value: 1023
         })
 
@@ -836,8 +836,8 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{
-          min_value: 100,
-          max_value: 900,
+          min_value: 200,
+          max_value: 800,
           max_hardware_value: 1023
         })
 
@@ -854,8 +854,8 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{
-          min_value: 100,
-          max_value: 900,
+          min_value: 200,
+          max_value: 800,
           max_hardware_value: 1023
         })
 
@@ -962,12 +962,47 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
     end
 
     test "a calibration hold survives a reconnect", %{port: port} do
-      calibrated_input(port, 3)
+      config_id = calibrated_input(port, 3)
       ConfigurationManager.hold_fault_checks(port, 3)
       connect(unique_port(), nil)
-      calibrated_input(port, 3)
+      connect(port, config_id)
       value(port, 3, 1023)
       assert_receive {:input_value_updated, ^port, 3, 1023}
+    end
+
+    test "a check skipped during a calibration starts over afterwards", %{port: port} do
+      calibrated_input(port, 3)
+      test_pid = self()
+
+      holder =
+        spawn(fn ->
+          ConfigurationManager.hold_fault_checks(port, 3)
+          send(test_pid, :held)
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      value(port, 3, 1023)
+      assert_receive :held
+      refute_receive {:input_faults_changed, ^port, _}, InputFaults.confirm_ms() * 2 + 100
+
+      ref = Process.monitor(holder)
+      send(holder, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      wait_until_released(port, 3)
+
+      value(port, 3, 1023)
+      assert_receive {:input_faults_changed, ^port, %{3 => _}}, 1_000
+    end
+
+    test "a hold ends when another device shows up on its port", %{port: port} do
+      calibrated_input(port, 3)
+      ConfigurationManager.hold_fault_checks(port, 3)
+      calibrated_input(port, 3)
+      value(port, 3, 1023)
+      refute_receive {:input_value_updated, ^port, 3, 1023}
     end
 
     test "re-enabling passes the last value at once", %{port: port} do
@@ -1005,12 +1040,13 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       {:ok, _} =
         Hardware.save_calibration(input.id, %{
-          min_value: 100,
-          max_value: 900,
+          min_value: 200,
+          max_value: 800,
           max_hardware_value: 1023
         })
 
       connect(port, device.config_id)
+      device.config_id
     end
 
     # The manager's own DOWN for the holder can arrive after ours.

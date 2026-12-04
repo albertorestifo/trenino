@@ -128,6 +128,15 @@ defmodule Trenino.Hardware.InputFaultsTest do
       assert {:fault, _, 500} = InputFaults.confirm(t, 0, token)
     end
 
+    test "a check whose timer never fired starts over" do
+      t = tracker([adc(0, 200, 800)])
+      {:suspect, t, _lost} = InputFaults.value(t, 0, 950, 0)
+      assert {:suspect, t, nil} = InputFaults.value(t, 0, 950, 100)
+      assert {:suspect, t, token} = InputFaults.value(t, 0, 1023, 2_000)
+      assert is_reference(token)
+      assert {:fault, _, _} = InputFaults.confirm(t, 0, token)
+    end
+
     test "a value back in range before the check cancels it" do
       t = tracker([adc(0, 200, 800)])
       {:suspect, t, token} = InputFaults.value(t, 0, 0, 0)

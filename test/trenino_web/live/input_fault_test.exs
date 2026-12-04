@@ -103,8 +103,8 @@ defmodule TreninoWeb.InputFaultTest do
   } do
     {:ok, _} =
       Hardware.save_calibration(input.id, %{
-        min_value: 100,
-        max_value: 900,
+        min_value: 200,
+        max_value: 800,
         max_hardware_value: 1023
       })
 

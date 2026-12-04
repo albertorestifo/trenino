@@ -38,8 +38,9 @@ defmodule Trenino.Hardware.InputFaults do
   # device's filter can settle a few counts short of the rail (heavy smoothing stops
   # at 1017-1019); a watched calibration ends at least @margin from it anyway.
   @rail 50
-  # A rail is only watched when the calibrated range stays this far from it.
-  @margin 100
+  # A rail is only watched when the calibrated range stays this far from it, which
+  # leaves at least 100 counts past the calibrated end for a lever that goes further.
+  @margin @rail + 100
   # Counts past a calibrated end that still count as inside the range.
   @tolerance 20
   # How far back, before an episode starts, the restore value is taken from, and how
@@ -260,11 +261,12 @@ defmodule Trenino.Hardware.InputFaults do
 
   defp suspect(state, pin, value, now) do
     case Map.fetch(state.suspects, pin) do
-      {:ok, %Suspect{} = suspect} ->
+      # A check is under way (one whose timer was skipped is started over).
+      {:ok, %Suspect{since: since} = suspect} when now - since <= @confirm_ms * 2 ->
         suspects = Map.put(state.suspects, pin, %{suspect | value: value})
         {:suspect, %{state | suspects: suspects}, nil}
 
-      :error ->
+      _ ->
         token = make_ref()
         suspect = %Suspect{token: token, since: now, value: value}
         {:suspect, %{state | suspects: Map.put(state.suspects, pin, suspect)}, token}

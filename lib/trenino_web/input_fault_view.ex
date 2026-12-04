@@ -147,6 +147,10 @@ defmodule TreninoWeb.InputFaultView do
     do:
       "Its values are ignored for now. If the wiring is fine and the lever really reaches this far, recalibrate it, or re-enable it to use it as it is."
 
+  def status(%Item{reason: :open}),
+    do:
+      "Its values are ignored until you reconnect the controller. Once the signal looks right again you can re-enable it here. A lever left at its top end only reads as fixed once you move it away from that end."
+
   def status(%Item{}),
     do:
       "Its values are ignored until you reconnect the controller. Once the signal looks right again you can re-enable it here."

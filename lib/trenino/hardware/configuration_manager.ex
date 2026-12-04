@@ -59,7 +59,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
             applied_at: %{String.t() => integer()},
             input_faults: %{String.t() => InputFaults.t()},
             config_ids: %{String.t() => integer()},
-            held: %{{String.t(), integer()} => [reference()]}
+            held: %{{String.t(), integer()} => [{reference(), integer() | nil}]}
           }
 
     # applied_at: port => monotonic ms of its last ConfigurationStored, so module errors
@@ -67,7 +67,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
     # input_faults: port => wiring faults of its inputs this session (see InputFaults).
     # config_ids: port => config_id of each connected device, to load rail limits.
     # held: {port, pin} => monitors of calibration sessions: no rail checks meanwhile.
-    # Kept across a reconnect (a session outlives a USB blip) until the session ends.
+    # Kept across a reconnect (a session outlives a USB blip) until the session ends,
+    # with the config id of the device it was for: another device on the port ends it.
     defstruct in_flight: %{},
               input_values: %{},
               subscribed_ports: MapSet.new(),
@@ -251,7 +252,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @impl true
   def handle_call({:hold_fault_checks, port, pin}, {pid, _}, %State{} = state) do
     ref = Process.monitor(pid)
-    {:reply, :ok, %{state | held: Map.update(state.held, {port, pin}, [ref], &[ref | &1])}}
+    hold = {ref, Map.get(state.config_ids, port)}
+    {:reply, :ok, %{state | held: Map.update(state.held, {port, pin}, [hold], &[hold | &1])}}
   end
 
   @impl true
@@ -420,8 +422,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{} = state) do
     held =
       state.held
-      |> Map.new(fn {key, refs} -> {key, List.delete(refs, ref)} end)
-      |> Map.reject(fn {_, refs} -> refs == [] end)
+      |> Map.new(fn {key, holds} -> {key, List.keydelete(holds, ref, 0)} end)
+      |> Map.reject(fn {_, holds} -> holds == [] end)
 
     {:noreply, %{state | held: held}}
   end
@@ -647,7 +649,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
     state = %{
       state
       | input_faults: Map.new(kept),
-        config_ids: config_ids
+        config_ids: config_ids,
+        held: drop_foreign_holds(state.held, config_ids)
     }
 
     Enum.each(gone, fn {port, tracker} ->
@@ -656,6 +659,23 @@ defmodule Trenino.Hardware.ConfigurationManager do
 
     state
   end
+
+  # A hold for one device ends when another device shows up on its port.
+  defp drop_foreign_holds(held, config_ids) do
+    held
+    |> Map.new(fn {{port, _pin} = key, holds} ->
+      {kept, dropped} = Enum.split_with(holds, &same_device?(&1, Map.fetch(config_ids, port)))
+      Enum.each(dropped, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
+      {key, kept}
+    end)
+    |> Map.reject(fn {_, holds} -> holds == [] end)
+  end
+
+  # A port with no device now keeps its holds (a USB blip); so does a hold taken
+  # before the device's config id was known.
+  defp same_device?({_ref, nil}, _now), do: true
+  defp same_device?({_ref, _config_id}, :error), do: true
+  defp same_device?({_ref, config_id}, {:ok, now}), do: config_id == now
 
   defp maybe_subscribe_to_port(%State{} = state, port) do
     if MapSet.member?(state.subscribed_ports, port) do
