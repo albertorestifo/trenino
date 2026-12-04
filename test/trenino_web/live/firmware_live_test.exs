@@ -197,15 +197,34 @@ defmodule TreninoWeb.FirmwareLiveTest do
       assert has_element?(view, ~s{#environment-selection-form option[selected][value="uno"]})
     end
 
-    test "a failed update's error stays with the device until it leaves", %{conn: conn} do
+    test "a failed update's error stays while its port is away and goes with the device", %{
+      conn: conn
+    } do
       {:ok, view, _html} = live(conn, ~p"/firmware")
-      show_devices(view, [device("COM3", board: "uno")])
+      show_devices(view, [device("COM3", board: "uno"), device("COM4", board: "uno")])
       send(view.pid, {:upload_started, "u1", "COM3", "uno"})
+      send(view.pid, {:upload_started, "u2", "COM4", "uno"})
       send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
       assert render(view) =~ "Wrong board"
 
-      refute show_devices(view, []) =~ "Wrong board"
-      refute show_devices(view, [device("COM3", board: "uno")]) =~ "Wrong board"
+      # Update all: COM3 is off the list until every upload ends.
+      show_devices(view, [device("COM4", board: "uno", status: :uploading)])
+      send(view.pid, {:upload_completed, "u2", 10})
+      show_devices(view, [])
+      assert show_devices(view, [device("COM3", board: "uno")]) =~ "Wrong board"
+
+      # A different device on the same port does not inherit the error.
+      refute show_devices(view, [device("COM3", board: "leonardo")]) =~ "Wrong board"
+    end
+
+    test "the modal does not offer another board's image for a known board", %{conn: conn} do
+      stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
+      {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
+      show_devices(view, [device("COM3", board: "leonardo", board_source: :device)])
+
+      assert has_element?(view, "#no-firmware-for-board", "Arduino Leonardo")
+      assert has_element?(view, ~s{button[phx-click="start_upload"][disabled]})
+      refute has_element?(view, "#environment-selection-form")
     end
   end
 end
