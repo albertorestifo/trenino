@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- The firmware install page can be opened at any time, from **Settings** (Controller
+  Firmware) or from the devices menu in the header, not only from an update prompt or a
+  device that failed to connect.
+
 ## [0.9.5] - 2026-12-04
 
 ### Added

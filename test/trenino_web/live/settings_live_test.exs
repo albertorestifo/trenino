@@ -34,6 +34,11 @@ defmodule TreninoWeb.SettingsLiveTest do
       assert has_element?(view, "input[data-testid='error-reporting-toggle'][checked]")
     end
 
+    test "links to the firmware page", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/settings")
+      assert has_element?(view, "#firmware a[href='/firmware']", "Install firmware")
+    end
+
     test "shows a link to revisit the consent screen", %{conn: conn} do
       {:ok, _view, html} = live(conn, ~p"/settings")
       assert html =~ ~s(href="/consent")

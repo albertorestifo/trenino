@@ -521,6 +521,16 @@ defmodule TreninoWeb.NavComponents do
           name={Map.get(@device_names, device.device_config_id)}
         />
       </div>
+
+      <div class="px-4 py-2 border-t border-base-300">
+        <.link
+          id="nav-firmware-link"
+          navigate={~p"/firmware"}
+          class="text-xs text-muted underline underline-offset-2 hover:text-base-content transition-colors"
+        >
+          Install firmware
+        </.link>
+      </div>
     </div>
     """
   end

@@ -215,6 +215,15 @@ defmodule TreninoWeb.ConfigurationListLiveTest do
   defp device(port, status),
     do: %Trenino.Serial.Connection.DeviceConnection{port: port, status: status}
 
+  describe "firmware link" do
+    test "the devices dropdown links to the firmware page", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/")
+      open_dropdown(view)
+
+      assert has_element?(view, "#nav-firmware-link[href='/firmware']", "Install firmware")
+    end
+  end
+
   describe "device scanning" do
     test "scan button shows scanning state when clicked", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/")

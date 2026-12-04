@@ -240,6 +240,22 @@ defmodule TreninoWeb.SettingsLive do
             </li>
           </ul>
         </section>
+
+        <div class="border-t border-base-300 my-10"></div>
+
+        <section id="firmware">
+          <h2 class="text-xl font-semibold mb-2">Controller Firmware</h2>
+          <p class="text-sm text-muted mb-5">
+            Install firmware on a new controller, or reinstall or update it on one you have.
+          </p>
+          <.link
+            navigate={~p"/firmware"}
+            class="flex items-center justify-between gap-4 px-4 py-3 border border-base-300 rounded hover:bg-base-200 transition-colors"
+          >
+            <div class="font-medium">Install firmware</div>
+            <.icon name="hero-chevron-right" class="w-4 h-4 text-muted shrink-0" />
+          </.link>
+        </section>
       </div>
     </main>
     """
