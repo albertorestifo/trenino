@@ -9,6 +9,7 @@ defmodule Trenino.Serial.Connection do
   use GenServer
 
   alias Circuits.UART
+  alias Trenino.Firmware.BoardDetection
   alias Trenino.Serial.Connection.DeviceConnection
   alias Trenino.Serial.Connection.State
   alias Trenino.Serial.Discovery
@@ -63,6 +64,16 @@ defmodule Trenino.Serial.Connection do
   def start_link(_opts) do
     GenServer.start_link(__MODULE__, %State{}, name: __MODULE__)
   end
+
+  @doc """
+  True if a `list_ports/0` entry is the Caterina bootloader of a board we
+  flash (Leonardo, Micro, SparkFun Pro Micro).
+  """
+  @spec bootloader_port?(map() | nil) :: boolean()
+  def bootloader_port?(%{vendor_id: vendor_id, product_id: product_id}),
+    do: {vendor_id, product_id} in @bootloader_usb_ids
+
+  def bootloader_port?(_info), do: false
 
   @doc "Get all connected devices"
   @spec connected_devices() :: [DeviceConnection.t()]
@@ -217,7 +228,7 @@ defmodule Trenino.Serial.Connection do
   ## Returns
 
     * `{:ok, token}` - Port is now available for avrdude
-    * `{:error, :upload_in_progress}` - Another upload is already in progress
+    * `{:error, :upload_in_progress}` - This port is already being flashed
     * `{:error, reason}` - The connection manager did not answer (busy or restarting)
   """
   @spec request_upload_access(String.t()) ::
@@ -300,7 +311,7 @@ defmodule Trenino.Serial.Connection do
 
   @impl true
   def handle_call({:request_upload_access, port, request_ref}, {owner, _tag}, state) do
-    if upload_in_progress?(state) do
+    if port_uploading?(state, port) do
       {:reply, {:error, :upload_in_progress}, state}
     else
       {token, updated_state} = grant_upload_access(state, port, owner, request_ref)
@@ -329,10 +340,12 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_cast({:connect, port}, state) do
+  def handle_cast({:connect, port}, state), do: handle_cast({:connect, port, nil}, state)
+
+  def handle_cast({:connect, port, usb_ids}, state) do
     # Double-check we should still connect (state may have changed)
     if should_connect?(port, state) do
-      do_connect(port, state)
+      do_connect(port, usb_ids, state)
     else
       {:noreply, state}
     end
@@ -387,8 +400,8 @@ defmodule Trenino.Serial.Connection do
 
   @impl true
   def handle_cast({:abandon_upload_access, port, request_ref}, state) do
-    case state.upload_owner do
-      %{port: ^port, request_ref: ^request_ref} ->
+    case Map.get(state.upload_owners, port) do
+      %{request_ref: ^request_ref} ->
         Logger.warning("Upload access to #{port} was granted after the request timed out")
         {:noreply, release_upload(state, port)}
 
@@ -479,22 +492,17 @@ defmodule Trenino.Serial.Connection do
 
   # The process holding an upload token exited without releasing it.
   @impl true
-  def handle_info(
-        {:DOWN, ref, :process, _pid, reason},
-        %State{upload_owner: %{monitor_ref: ref, port: port}} = state
-      ) do
-    Logger.warning("Upload owner for port #{port} exited (#{inspect(reason)}), releasing it")
-    {:noreply, release_upload(state, port)}
-  end
-
-  @impl true
-  def handle_info({:DOWN, _ref, :process, pid, reason}, state) do
-    case find_port_by_pid(state, pid) do
+  def handle_info({:DOWN, ref, :process, pid, reason}, state) do
+    case upload_owner_port(state, ref) do
       nil ->
-        {:noreply, state}
+        case find_port_by_pid(state, pid) do
+          nil -> {:noreply, state}
+          port -> handle_uart_down(state, port, reason)
+        end
 
       port ->
-        handle_uart_down(state, port, reason)
+        Logger.warning("Upload owner for port #{port} exited (#{inspect(reason)}), releasing it")
+        {:noreply, release_upload(state, port)}
     end
   end
 
@@ -585,6 +593,17 @@ defmodule Trenino.Serial.Connection do
     ports |> Map.values() |> Enum.any?(&(&1.status == :uploading))
   end
 
+  defp upload_owner_port(%State{upload_owners: owners}, ref) do
+    Enum.find_value(owners, fn
+      {port, %{monitor_ref: ^ref}} -> port
+      _ -> nil
+    end)
+  end
+
+  defp port_uploading?(state, port) do
+    match?(%DeviceConnection{status: :uploading}, State.get(state, port))
+  end
+
   # Closes any UART on the port, marks it :uploading and monitors the owner,
   # so the port is released if the owner exits without releasing it.
   defp grant_upload_access(state, port, owner, request_ref) do
@@ -605,20 +624,21 @@ defmodule Trenino.Serial.Connection do
     {updated_conn, token} = DeviceConnection.mark_uploading(conn)
 
     upload_owner = %{
-      port: port,
       pid: owner,
       monitor_ref: Process.monitor(owner),
       request_ref: request_ref
     }
 
-    {token, %State{State.put(state, updated_conn) | upload_owner: upload_owner}}
+    owners = Map.put(state.upload_owners, port, upload_owner)
+    {token, %State{State.put(state, updated_conn) | upload_owners: owners}}
   end
 
-  defp release_upload(%State{upload_owner: owner} = state, port) do
+  defp release_upload(%State{upload_owners: owners} = state, port) do
+    {owner, owners} = Map.pop(owners, port)
     if owner, do: Process.demonitor(owner.monitor_ref, [:flush])
 
     # Remove the port entry so it's discovered fresh (no backoff delay)
-    updated_state = %State{State.delete(state, port) | upload_owner: nil}
+    updated_state = %State{State.delete(state, port) | upload_owners: owners}
     broadcast_update(updated_state)
     # Trigger a scan soon to reconnect quickly
     Process.send_after(self(), :post_upload_scan, 500)
@@ -671,7 +691,7 @@ defmodule Trenino.Serial.Connection do
 
         ports
         |> Enum.reject(fn {_port, info} -> bootloader_port?(info) end)
-        |> Enum.map(fn {port, _info} -> port end)
+        |> Map.new(fn {port, info} -> {port, BoardDetection.usb_ids(info)} end)
         |> connect_eligible_ports(state)
 
         %State{state | enumerate_failing?: false}
@@ -690,17 +710,20 @@ defmodule Trenino.Serial.Connection do
     end
   end
 
+  # all_ports maps each port to its USB vendor and product id (nil if unlisted).
   defp connect_eligible_ports(all_ports, state) do
-    eligible_ports = Enum.filter(all_ports, &should_connect?(&1, state))
+    eligible_ports = Enum.filter(all_ports, fn {port, _usb} -> should_connect?(port, state) end)
 
     # Scans run every few seconds; only log when there is something to connect.
     if eligible_ports != [] do
       Logger.debug(
-        "Discovery: found #{length(all_ports)} ports, #{length(eligible_ports)} eligible"
+        "Discovery: found #{map_size(all_ports)} ports, #{length(eligible_ports)} eligible"
       )
     end
 
-    Enum.each(eligible_ports, &GenServer.cast(__MODULE__, {:connect, &1}))
+    Enum.each(eligible_ports, fn {port, usb_ids} ->
+      GenServer.cast(__MODULE__, {:connect, port, usb_ids})
+    end)
   end
 
   # While an upload runs, no new port is opened: the board re-enumerates (on
@@ -716,11 +739,6 @@ defmodule Trenino.Serial.Connection do
         conn -> DeviceConnection.should_retry?(conn)
       end
   end
-
-  defp bootloader_port?(%{vendor_id: vendor_id, product_id: product_id}),
-    do: {vendor_id, product_id} in @bootloader_usb_ids
-
-  defp bootloader_port?(_info), do: false
 
   defp find_port_by_pid(%State{ports: ports}, pid) do
     case Enum.find(ports, fn {_port, conn} -> conn.pid == pid end) do
@@ -738,11 +756,11 @@ defmodule Trenino.Serial.Connection do
     Enum.reduce(failed_ports, state, &State.delete(&2, &1))
   end
 
-  defp do_connect(port, state) do
+  defp do_connect(port, usb_ids, state) do
     case UART.start_link() do
       {:ok, pid} ->
         Process.monitor(pid)
-        do_open_port(port, pid, state)
+        do_open_port(port, pid, usb_ids, state)
 
       {:error, reason} ->
         Logger.error("Failed to start UART process for port #{port}: #{inspect(reason)}")
@@ -750,10 +768,14 @@ defmodule Trenino.Serial.Connection do
     end
   end
 
-  defp do_open_port(port, pid, state) do
+  defp do_open_port(port, pid, usb_ids, state) do
     # Track immediately in :connecting state, keeping the failure count of a
     # previous failed attempt so the retry backoff keeps growing
-    conn = DeviceConnection.new(port, pid, State.get(state, port))
+    conn =
+      port
+      |> DeviceConnection.new(pid, State.get(state, port))
+      |> DeviceConnection.put_usb_ids(usb_ids)
+
     state_with_conn = State.put(state, conn)
 
     # UART.open is a GenServer.call to the UART process. If the UART process's

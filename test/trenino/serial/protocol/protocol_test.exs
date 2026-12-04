@@ -41,6 +41,13 @@ defmodule Trenino.Serial.ProtocolTest do
 
       assert decoded == original
     end
+
+    test "report_board adds the flags byte, which old firmware ignores" do
+      {:ok, encoded} = IdentityRequest.encode(%IdentityRequest{request_id: 1, report_board: true})
+      assert encoded == <<0x00, 0x01, 0x00, 0x00, 0x00, 0x01>>
+
+      assert {:ok, %IdentityRequest{request_id: 1, report_board: true}} = Message.decode(encoded)
+    end
   end
 
   describe "IdentityResponse" do
@@ -84,6 +91,46 @@ defmodule Trenino.Serial.ProtocolTest do
       {:ok, decoded} = Message.decode(encoded)
 
       assert decoded == original
+    end
+
+    test "decodes the 13-byte form with the board" do
+      body = <<0x78, 0x56, 0x34, 0x12, 0x03, 0x06, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x05>>
+
+      assert {:ok, %IdentityResponse{board: :nanoatmega328new, version: "3.6.0"}} =
+               IdentityResponse.decode_body(body)
+    end
+
+    test "a board id this app does not know, or 0, decodes as :unknown" do
+      base = <<0x78, 0x56, 0x34, 0x12, 0x03, 0x06, 0x00, 0xEF, 0xBE, 0xAD, 0xDE>>
+
+      assert {:ok, %IdentityResponse{board: :unknown}} =
+               IdentityResponse.decode_body(base <> <<0>>)
+
+      assert {:ok, %IdentityResponse{board: :unknown}} =
+               IdentityResponse.decode_body(base <> <<200>>)
+    end
+
+    test "rejects more than one trailing byte" do
+      body = <<0x78, 0x56, 0x34, 0x12, 0x03, 0x06, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x05, 0x00>>
+      assert IdentityResponse.decode_body(body) == {:error, :invalid_message}
+    end
+
+    test "roundtrip with every board" do
+      for board <- [
+            :sparkfun_promicro16,
+            :leonardo,
+            :micro,
+            :uno,
+            :nanoatmega328new,
+            :megaatmega2560,
+            :due,
+            :esp32dev
+          ] do
+        original = %IdentityResponse{request_id: 7, version: "3.6.0", config_id: 9, board: board}
+        {:ok, encoded} = IdentityResponse.encode(original)
+        assert byte_size(encoded) == 13
+        assert {:ok, ^original} = Message.decode(encoded)
+      end
     end
   end
 
