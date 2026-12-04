@@ -60,6 +60,7 @@ npm-debug.log
 /tauri/src-tauri/binaries/*-x86_64-apple-darwin
 /tauri/src-tauri/binaries/*-x86_64-unknown-linux-gnu
 /tauri/src-tauri/binaries/*-x86_64-pc-windows-msvc
+/tauri/**/target
 
 # VC++ Redistributable (downloaded in CI)
 /tauri/src-tauri/resources/vc_redist.x64.exe
