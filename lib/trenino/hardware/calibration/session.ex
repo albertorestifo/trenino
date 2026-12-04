@@ -70,6 +70,7 @@ defmodule Trenino.Hardware.Calibration.Session do
   alias Trenino.Hardware.AngleSensor
   alias Trenino.Hardware.Calibration.Analyzer
   alias Trenino.Hardware.Calibration.Analyzer.Analysis
+  alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Hardware.Input.Calibration
   alias Trenino.Serial.Connection
   alias Trenino.Serial.Protocol.SetRawStream
@@ -340,6 +341,9 @@ defmodule Trenino.Hardware.Calibration.Session do
       stall_ms: Keyword.get(opts, :stall_ms, @stall_ms),
       started_at: now_ms()
     }
+
+    # Calibrating may take the input past the ends of its old calibration.
+    ConfigurationManager.hold_fault_checks(port, pin)
 
     if raw_stream do
       Hardware.subscribe_raw_samples(port)

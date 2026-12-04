@@ -12,6 +12,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
 
   alias Trenino.Hardware
   alias Trenino.Hardware.{AngleSensor, I2cModule, Input, InputNormalizer, Matrix, Output}
+  alias TreninoWeb.InputFaultView
 
   attr :device, :map, required: true
   attr :device_form, :map, required: true
@@ -113,7 +114,14 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :unresponsive_pins, :any, default: MapSet.new()
   attr :throttled_pins, :any, default: MapSet.new()
 
+  attr :faults, :map,
+    default: %{},
+    doc: "pin => TreninoWeb.InputFaultView.Item, inputs disabled by a wiring fault"
+
   def inputs_section(assigns) do
+    assigns =
+      assign(assigns, :fault_list, assigns.faults |> Map.values() |> Enum.sort_by(& &1.pin))
+
     ~H"""
     <.config_section
       id="inputs"
@@ -127,14 +135,59 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
       <:actions>
         <.section_action id="add-input" label="Add input" on_click="open_add_input_modal" />
       </:actions>
+      <:notice :if={@fault_list != []}>
+        <div class="space-y-2">
+          <.input_fault_notice :for={item <- @fault_list} item={item} />
+        </div>
+      </:notice>
       <.inputs_table
         inputs={@inputs}
         input_values={@input_values}
         active_port={@active_port}
         unresponsive_pins={@unresponsive_pins}
         throttled_pins={@throttled_pins}
+        faults={@faults}
       />
     </.config_section>
+    """
+  end
+
+  attr :item, InputFaultView.Item, required: true
+
+  # One disabled input: what is wrong, what to check, and Re-enable once it looks right.
+  defp input_fault_notice(assigns) do
+    ~H"""
+    <div
+      id={"input-fault-#{@item.pin}"}
+      role="alert"
+      class={[
+        "alert alert-soft text-sm items-start",
+        if(@item.recovered, do: "alert-warning", else: "alert-error")
+      ]}
+    >
+      <.icon
+        name={if @item.recovered, do: "hero-arrow-path", else: "hero-exclamation-triangle"}
+        class="size-5 shrink-0"
+      />
+      <div class="min-w-0 space-y-1">
+        <h4 class="font-medium">
+          {@item.name} is disabled for this session
+          <span class="font-mono text-xs text-muted">({@item.place})</span>
+        </h4>
+        <p>{InputFaultView.cause(@item)} {InputFaultView.check(@item)}</p>
+        <p class="text-muted">{InputFaultView.status(@item)}</p>
+      </div>
+      <button
+        :if={@item.recovered}
+        type="button"
+        phx-click="reenable_input"
+        phx-value-pin={@item.pin}
+        class="btn btn-sm btn-primary shrink-0"
+        aria-label={"Re-enable #{@item.name}"}
+      >
+        Re-enable
+      </button>
+    </div>
     """
   end
 
@@ -143,6 +196,7 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
   attr :active_port, :string, default: nil
   attr :unresponsive_pins, :any, default: MapSet.new()
   attr :throttled_pins, :any, default: MapSet.new()
+  attr :faults, :map, default: %{}
 
   defp inputs_table(assigns) do
     ~H"""
@@ -191,7 +245,21 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
             </td>
             <td id={"input-value-#{input.id}"} class="min-w-24">
               <span
-                :if={@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin)}
+                :for={fault <- List.wrap(@active_port && Map.get(@faults, input.pin))}
+                id={"input-disabled-#{input.id}"}
+                class={[
+                  "badge badge-soft badge-xs",
+                  if(fault.recovered, do: "badge-warning", else: "badge-error")
+                ]}
+                title={InputFaultView.cause(fault)}
+              >
+                {InputFaultView.badge(fault)}
+              </span>
+              <span
+                :if={
+                  @active_port != nil && !Map.has_key?(@faults, input.pin) &&
+                    MapSet.member?(@unresponsive_pins, input.pin)
+                }
                 id={"input-not-responding-#{input.id}"}
                 class="badge badge-soft badge-warning badge-xs"
                 title="No reading from this sensor. Check its cable and address."
@@ -199,7 +267,11 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
                 Not responding
               </span>
               <.input_value
-                :if={!(@active_port != nil && MapSet.member?(@unresponsive_pins, input.pin))}
+                :if={
+                  !(@active_port != nil &&
+                      (Map.has_key?(@faults, input.pin) ||
+                         MapSet.member?(@unresponsive_pins, input.pin)))
+                }
                 raw_value={Map.get(@input_values, input.pin)}
                 calibration={input.calibration}
                 active={@active_port != nil}
@@ -222,7 +294,10 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
             <td>
               <.row_actions id={"input-actions-#{input.id}"} name={input_name(input)}>
                 <:action
-                  :if={@active_port != nil && input.input_type == :analog}
+                  :if={
+                    @active_port != nil && input.input_type == :analog &&
+                      !Map.has_key?(@faults, input.pin)
+                  }
                   event="start_calibration"
                   values={%{id: input.id}}
                   icon="hero-adjustments-horizontal"

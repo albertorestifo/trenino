@@ -3,9 +3,11 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
   alias Trenino.Hardware
   alias Trenino.Hardware.ConfigurationManager
+  alias Trenino.Hardware.InputFaults
   alias Trenino.Serial.Protocol.ConfigurationError
   alias Trenino.Serial.Protocol.ConfigurationStored
   alias Trenino.Serial.Protocol.Configure
+  alias Trenino.Serial.Protocol.InputFault
   alias Trenino.Serial.Protocol.InputValue
   alias Trenino.Serial.Protocol.RawSample
 
@@ -726,6 +728,159 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
 
       # Values should be preserved
       assert %{5 => 100} = ConfigurationManager.get_input_values(port)
+    end
+  end
+
+  describe "input faults" do
+    setup do
+      port = unique_port()
+      Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@input_values_topic}:#{port}")
+      ConfigurationManager.subscribe_input_faults()
+      %{port: port}
+    end
+
+    defp report(port, pin, reason) do
+      send(ConfigurationManager, {:serial_message, port, %InputFault{pin: pin, reason: reason}})
+      :sys.get_state(ConfigurationManager)
+    end
+
+    defp value(port, pin, value) do
+      send(ConfigurationManager, {:serial_message, port, %InputValue{pin: pin, value: value}})
+      :sys.get_state(ConfigurationManager)
+    end
+
+    defp connect(port, config_id) do
+      send(
+        ConfigurationManager,
+        {:devices_updated, [%{port: port, status: :connected, device_config_id: config_id}]}
+      )
+
+      :sys.get_state(ConfigurationManager)
+    end
+
+    test "a device-reported fault disables the input for the session", %{port: port} do
+      value(port, 5, 400)
+      assert_receive {:input_value_updated, ^port, 5, 400}
+
+      report(port, 5, :open)
+
+      assert_receive {:input_faults_changed, ^port,
+                      %{5 => %InputFaults.Fault{reason: :open, recovered: false}}}
+
+      assert %{} == ConfigurationManager.get_input_values(port)
+      value(port, 5, 410)
+      refute_receive {:input_value_updated, ^port, 5, _}
+      assert {:error, :still_faulty} = ConfigurationManager.reenable_input(port, 5)
+
+      # The device says it works again: still disabled until re-enabled.
+      report(port, 5, :ok)
+      assert_receive {:input_faults_changed, ^port, %{5 => %InputFaults.Fault{recovered: true}}}
+      value(port, 5, 420)
+      refute_receive {:input_value_updated, ^port, 5, _}
+
+      assert :ok = ConfigurationManager.reenable_input(port, 5)
+      assert_receive {:input_faults_changed, ^port, faults} when faults == %{}
+      value(port, 5, 430)
+      assert_receive {:input_value_updated, ^port, 5, 430}
+    end
+
+    test "other inputs keep working", %{port: port} do
+      report(port, 5, :open)
+      value(port, 6, 100)
+      assert_receive {:input_value_updated, ^port, 6, 100}
+      assert %{^port => %{5 => _}} = ConfigurationManager.all_input_faults()
+    end
+
+    test "a disconnect ends the session's faults", %{port: port} do
+      report(port, 5, :open)
+      connect(unique_port(), nil)
+      assert_receive {:input_faults_changed, ^port, faults} when faults == %{}
+      assert %{} == ConfigurationManager.input_faults(port)
+      value(port, 5, 400)
+      assert_receive {:input_value_updated, ^port, 5, 400}
+    end
+
+    test "a value stuck at the end of the ADC range outside the calibration is a fault",
+         %{port: port} do
+      {:ok, device} = Hardware.create_device(%{name: "Rail device"})
+      {:ok, input} = Hardware.create_input(device.id, %{pin: 3, input_type: :analog})
+
+      {:ok, _} =
+        Hardware.save_calibration(input.id, %{
+          min_value: 100,
+          max_value: 900,
+          max_hardware_value: 1023
+        })
+
+      connect(port, device.config_id)
+      value(port, 3, 500)
+      assert_receive {:input_value_updated, ^port, 3, 500}
+
+      # Ground wire off: the reading jumps to the top rail. Held back, then a fault.
+      value(port, 3, 1023)
+      refute_receive {:input_value_updated, ^port, 3, 1023}
+
+      assert_receive {:input_faults_changed, ^port,
+                      %{3 => %InputFaults.Fault{reason: :stuck_high}}},
+                     1_000
+
+      # Back in range: recovered, still disabled until re-enabled.
+      value(port, 3, 500)
+      assert_receive {:input_faults_changed, ^port, %{3 => %InputFaults.Fault{recovered: true}}}
+      refute_received {:input_value_updated, ^port, 3, _}
+    end
+
+    test "a short visit to the rail is passed on", %{port: port} do
+      {:ok, device} = Hardware.create_device(%{name: "Rail device"})
+      {:ok, input} = Hardware.create_input(device.id, %{pin: 3, input_type: :analog})
+
+      {:ok, _} =
+        Hardware.save_calibration(input.id, %{
+          min_value: 100,
+          max_value: 900,
+          max_hardware_value: 1023
+        })
+
+      connect(port, device.config_id)
+      value(port, 3, 0)
+      value(port, 3, 400)
+      assert_receive {:input_value_updated, ^port, 3, 400}
+      refute_receive {:input_faults_changed, ^port, _}, InputFaults.confirm_ms() + 100
+    end
+
+    test "no rail check while the input is being calibrated", %{port: port} do
+      {:ok, device} = Hardware.create_device(%{name: "Rail device"})
+      {:ok, input} = Hardware.create_input(device.id, %{pin: 3, input_type: :analog})
+
+      {:ok, _} =
+        Hardware.save_calibration(input.id, %{
+          min_value: 100,
+          max_value: 900,
+          max_hardware_value: 1023
+        })
+
+      connect(port, device.config_id)
+      test_pid = self()
+
+      holder =
+        spawn(fn ->
+          ConfigurationManager.hold_fault_checks(port, 3)
+          send(test_pid, :held)
+
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      assert_receive :held
+      value(port, 3, 1023)
+      assert_receive {:input_value_updated, ^port, 3, 1023}
+
+      ref = Process.monitor(holder)
+      send(holder, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      value(port, 3, 1023)
+      refute_received {:input_value_updated, ^port, 3, 1023}
     end
   end
 

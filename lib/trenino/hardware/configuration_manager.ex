@@ -19,11 +19,13 @@ defmodule Trenino.Hardware.ConfigurationManager do
   alias Trenino.Hardware.Gauge
   alias Trenino.Hardware.I2cModule
   alias Trenino.Hardware.Input
+  alias Trenino.Hardware.InputFaults
   alias Trenino.Serial.Connection
 
   alias Trenino.Serial.Protocol.ConfigurationError
   alias Trenino.Serial.Protocol.ConfigurationStored
   alias Trenino.Serial.Protocol.Configure
+  alias Trenino.Serial.Protocol.InputFault
   alias Trenino.Serial.Protocol.InputValue
   alias Trenino.Serial.Protocol.ModuleError
   alias Trenino.Serial.Protocol.RawSample
@@ -38,6 +40,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @config_topic "hardware:configuration"
   @input_values_topic "hardware:input_values"
   @raw_samples_topic "hardware:raw_samples"
+  @input_faults_topic "hardware:input_faults"
 
   defmodule State do
     @moduledoc false
@@ -53,15 +56,24 @@ defmodule Trenino.Hardware.ConfigurationManager do
             in_flight: %{integer() => in_flight_info()},
             input_values: %{String.t() => %{integer() => integer()}},
             subscribed_ports: MapSet.t(String.t()),
-            applied_at: %{String.t() => integer()}
+            applied_at: %{String.t() => integer()},
+            input_faults: %{String.t() => InputFaults.t()},
+            config_ids: %{String.t() => integer()},
+            held: %{{String.t(), integer()} => reference()}
           }
 
     # applied_at: port => monotonic ms of its last ConfigurationStored, so module errors
     # that follow an Apply can be told apart from the ones repeated at every connect.
+    # input_faults: port => wiring faults of its inputs this session (see InputFaults).
+    # config_ids: port => config_id of each connected device, to load rail limits.
+    # held: {port, pin} => monitor of a calibration session: no rail checks meanwhile.
     defstruct in_flight: %{},
               input_values: %{},
               subscribed_ports: MapSet.new(),
-              applied_at: %{}
+              applied_at: %{},
+              input_faults: %{},
+              config_ids: %{},
+              held: %{}
   end
 
   # Client API
@@ -148,6 +160,39 @@ defmodule Trenino.Hardware.ConfigurationManager do
     end
   end
 
+  @doc """
+  Subscribe to input fault changes for every port: `{:input_faults_changed, port,
+  faults}`, where `faults` maps pin to `Trenino.Hardware.InputFaults.Fault` (empty
+  when none is left). `TreninoWeb.NavHook` keeps them in `@nav_input_faults` for
+  every page.
+  """
+  @spec subscribe_input_faults() :: :ok | {:error, term()}
+  def subscribe_input_faults, do: Phoenix.PubSub.subscribe(Trenino.PubSub, @input_faults_topic)
+
+  @doc "The faulty (disabled) inputs of a port, by pin."
+  @spec input_faults(String.t()) :: %{integer() => InputFaults.Fault.t()}
+  def input_faults(port), do: GenServer.call(__MODULE__, {:input_faults, port})
+
+  @doc "Ports with faulty inputs, and their faults by pin."
+  @spec all_input_faults() :: %{String.t() => %{integer() => InputFaults.Fault.t()}}
+  def all_input_faults, do: GenServer.call(__MODULE__, :all_input_faults)
+
+  @doc "Use an input again whose signal looks right again."
+  @spec reenable_input(String.t(), integer()) :: :ok | {:error, :not_faulty | :still_faulty}
+  def reenable_input(port, pin), do: GenServer.call(__MODULE__, {:reenable_input, port, pin})
+
+  @doc """
+  Skip the rail check of an input while the calling process lives (a calibration may
+  take an input to where its old calibration says it cannot go).
+  """
+  @spec hold_fault_checks(String.t(), integer()) :: :ok
+  def hold_fault_checks(port, pin),
+    do: GenServer.call(__MODULE__, {:hold_fault_checks, port, pin})
+
+  @doc "A calibration changed: reload the rail limits."
+  @spec calibration_changed() :: :ok
+  def calibration_changed, do: GenServer.cast(__MODULE__, :calibration_changed)
+
   # Server callbacks
 
   @impl true
@@ -172,6 +217,42 @@ defmodule Trenino.Hardware.ConfigurationManager do
   end
 
   @impl true
+  def handle_call({:input_faults, port}, _from, %State{} = state) do
+    {:reply, port_faults(state, port), state}
+  end
+
+  @impl true
+  def handle_call(:all_input_faults, _from, %State{} = state) do
+    faults =
+      for {port, tracker} <- state.input_faults,
+          faults = InputFaults.faults(tracker),
+          faults != %{},
+          into: %{},
+          do: {port, faults}
+
+    {:reply, faults, state}
+  end
+
+  @impl true
+  def handle_call({:reenable_input, port, pin}, _from, %State{} = state) do
+    case InputFaults.reenable(Map.get(state.input_faults, port, InputFaults.new()), pin) do
+      {:ok, tracker} ->
+        state = put_tracker(state, port, tracker)
+        broadcast_faults(state, port)
+        {:reply, :ok, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
+  end
+
+  @impl true
+  def handle_call({:hold_fault_checks, port, pin}, {pid, _}, %State{} = state) do
+    ref = Process.monitor(pid)
+    {:reply, :ok, %{state | held: Map.put(state.held, {port, pin}, ref)}}
+  end
+
+  @impl true
   def handle_call({:get_input_values, port}, _from, %State{} = state) do
     values = Map.get(state.input_values, port, %{})
     {:reply, values, state}
@@ -180,6 +261,11 @@ defmodule Trenino.Hardware.ConfigurationManager do
   @impl true
   def handle_cast({:ensure_port_subscription, port}, %State{} = state) do
     {:noreply, maybe_subscribe_to_port(state, port)}
+  end
+
+  @impl true
+  def handle_cast(:calibration_changed, %State{} = state) do
+    {:noreply, %{state | input_faults: Map.new(state.input_faults, &clear_limits/1)}}
   end
 
   @impl true
@@ -205,7 +291,8 @@ defmodule Trenino.Hardware.ConfigurationManager do
       broadcast_config_event({:configuration_failed, info.port, info.device_id, :disconnected})
     end)
 
-    {:noreply, %{state | input_values: new_input_values, in_flight: Map.new(active)}}
+    state = %{state | input_values: new_input_values, in_flight: Map.new(active)}
+    {:noreply, track_connected_devices(state, devices, connected_ports)}
   end
 
   @impl true
@@ -227,12 +314,14 @@ defmodule Trenino.Hardware.ConfigurationManager do
             Connection.update_device_config_id(port, config_id)
             broadcast_config_event({:configuration_applied, port, device, config_id})
 
-            {:noreply,
-             %{
-               state
-               | in_flight: new_in_flight,
-                 applied_at: Map.put(state.applied_at, port, now_ms())
-             }}
+            state = %{
+              state
+              | in_flight: new_in_flight,
+                applied_at: Map.put(state.applied_at, port, now_ms()),
+                config_ids: Map.put(state.config_ids, port, config_id)
+            }
+
+            {:noreply, restart_faults(state, port)}
 
           {:error, reason} ->
             Logger.error("Failed to update device with config_id: #{inspect(reason)}")
@@ -265,19 +354,84 @@ defmodule Trenino.Hardware.ConfigurationManager do
     end
   end
 
+  # Every consumer of input values gets them from here (the broadcast or the cache), so
+  # this is where the values of a faulty input are dropped.
   @impl true
   def handle_info({:serial_message, port, %InputValue{pin: pin, value: value}}, %State{} = state) do
-    port_values = Map.get(state.input_values, port, %{})
-    updated_values = Map.put(port_values, pin, value)
-    new_input_values = Map.put(state.input_values, port, updated_values)
+    state = ensure_limits(state, port)
+    tracker = Map.get(state.input_faults, port, InputFaults.new())
+    checks? = not Map.has_key?(state.held, {port, pin})
 
-    Phoenix.PubSub.broadcast(
-      Trenino.PubSub,
-      "#{@input_values_topic}:#{port}",
-      {:input_value_updated, port, pin, value}
-    )
+    case InputFaults.value(tracker, pin, value, checks?) do
+      {:pass, tracker} ->
+        state = put_tracker(state, port, tracker)
+        port_values = Map.get(state.input_values, port, %{})
+        new_input_values = Map.put(state.input_values, port, Map.put(port_values, pin, value))
 
-    {:noreply, %{state | input_values: new_input_values}}
+        Phoenix.PubSub.broadcast(
+          Trenino.PubSub,
+          "#{@input_values_topic}:#{port}",
+          {:input_value_updated, port, pin, value}
+        )
+
+        {:noreply, %{state | input_values: new_input_values}}
+
+      {:drop, tracker, changed?} ->
+        state = put_tracker(state, port, tracker)
+        if changed?, do: broadcast_faults(state, port)
+        {:noreply, state}
+
+      {:suspect, tracker, reason, new?} ->
+        if new? do
+          Process.send_after(
+            self(),
+            {:confirm_input_fault, port, pin, reason},
+            InputFaults.confirm_ms()
+          )
+        end
+
+        {:noreply, put_tracker(state, port, tracker)}
+    end
+  end
+
+  @impl true
+  def handle_info(
+        {:serial_message, port, %InputFault{pin: pin, reason: reason}},
+        %State{} = state
+      ) do
+    if reason != :ok do
+      Logger.warning(
+        "Input on pin #{pin} of #{port} is faulty (#{reason}); disabled for this session"
+      )
+    end
+
+    tracker = Map.get(state.input_faults, port, InputFaults.new())
+    {tracker, changed?} = InputFaults.device_report(tracker, pin, reason)
+    {:noreply, fault_changed(state, port, pin, tracker, changed?)}
+  end
+
+  @impl true
+  def handle_info({:confirm_input_fault, port, pin, reason}, %State{} = state) do
+    case Map.fetch(state.input_faults, port) do
+      {:ok, tracker} ->
+        {tracker, changed?} = InputFaults.confirm(tracker, pin, reason)
+
+        if changed? do
+          Logger.warning(
+            "Input on pin #{pin} of #{port} stays at the end of the ADC range (#{reason}); disabled for this session"
+          )
+        end
+
+        {:noreply, fault_changed(state, port, pin, tracker, changed?)}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, %State{} = state) do
+    {:noreply, %{state | held: Map.reject(state.held, fn {_, held_ref} -> held_ref == ref end)}}
   end
 
   # Firmware 3.3.0 reports a gauge that failed to start (a pin the board lacks, or no
@@ -361,6 +515,112 @@ defmodule Trenino.Hardware.ConfigurationManager do
   end
 
   # Private helpers
+
+  # Faults of a port, by pin.
+  defp port_faults(%State{} = state, port) do
+    case Map.fetch(state.input_faults, port) do
+      {:ok, tracker} -> InputFaults.faults(tracker)
+      :error -> %{}
+    end
+  end
+
+  defp put_tracker(%State{} = state, port, tracker),
+    do: %{state | input_faults: Map.put(state.input_faults, port, tracker)}
+
+  # A newly faulty input also leaves the value cache, so nobody reads its last value.
+  defp fault_changed(%State{} = state, port, _pin, tracker, false),
+    do: put_tracker(state, port, tracker)
+
+  defp fault_changed(%State{} = state, port, pin, tracker, true) do
+    state = put_tracker(state, port, tracker)
+
+    state =
+      if InputFaults.faulty?(tracker, pin) do
+        %{state | input_values: Map.update(state.input_values, port, %{}, &Map.delete(&1, pin))}
+      else
+        state
+      end
+
+    broadcast_faults(state, port)
+    state
+  end
+
+  defp broadcast_faults(%State{} = state, port) do
+    Phoenix.PubSub.broadcast(
+      Trenino.PubSub,
+      @input_faults_topic,
+      {:input_faults_changed, port, port_faults(state, port)}
+    )
+  end
+
+  defp clear_limits({port, tracker}), do: {port, InputFaults.clear_limits(tracker)}
+
+  # Load the rail limits of a port's inputs on its first value after a (re)connect,
+  # apply or calibration.
+  defp ensure_limits(%State{} = state, port) do
+    tracker = Map.get(state.input_faults, port, InputFaults.new())
+
+    if InputFaults.limits_loaded?(tracker) do
+      state
+    else
+      put_tracker(state, port, InputFaults.put_limits(tracker, load_limits(state, port)))
+    end
+  end
+
+  defp load_limits(%State{} = state, port) do
+    with {:ok, config_id} <- Map.fetch(state.config_ids, port),
+         {:ok, device} <- Hardware.get_device_by_config_id(config_id),
+         {:ok, inputs} <- Hardware.list_inputs(device.id) do
+      InputFaults.rail_limits(inputs)
+    else
+      _ -> %{}
+    end
+  rescue
+    error ->
+      Logger.warning("Could not load input calibrations for #{port}: #{Exception.message(error)}")
+      %{}
+  end
+
+  # A new configuration recreates the device's inputs: start the session's faults over.
+  defp restart_faults(%State{} = state, port) do
+    had_faults? = port_faults(state, port) != %{}
+    state = %{state | input_faults: Map.delete(state.input_faults, port)}
+    if had_faults?, do: broadcast_faults(state, port)
+    state
+  end
+
+  # Listen to every connected controller, so its faults are known even when no page
+  # shows its inputs, and forget the faults of the ones that went away.
+  defp track_connected_devices(%State{} = state, devices, connected_ports) do
+    config_ids =
+      for device <- devices,
+          MapSet.member?(connected_ports, device.port),
+          is_integer(Map.get(device, :device_config_id)),
+          into: %{},
+          do: {device.port, device.device_config_id}
+
+    state = Enum.reduce(connected_ports, state, &maybe_subscribe_to_port(&2, &1))
+
+    {kept, gone} =
+      Enum.split_with(state.input_faults, fn {port, _} ->
+        MapSet.member?(connected_ports, port) and
+          Map.get(state.config_ids, port) == Map.get(config_ids, port)
+      end)
+
+    state = %{
+      state
+      | input_faults: Map.new(kept),
+        config_ids: config_ids,
+        held:
+          Map.filter(state.held, fn {{port, _pin}, _} -> MapSet.member?(connected_ports, port) end)
+    }
+
+    Enum.each(gone, fn {port, tracker} ->
+      if InputFaults.faults(tracker) != %{}, do: broadcast_faults(state, port)
+    end)
+
+    state
+  end
 
   defp maybe_subscribe_to_port(%State{} = state, port) do
     if MapSet.member?(state.subscribed_ports, port) do

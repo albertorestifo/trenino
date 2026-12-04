@@ -99,6 +99,50 @@ defmodule TreninoWeb.NavComponents do
     """
   end
 
+  @doc """
+  Banner for inputs disabled by a wiring fault (see `TreninoWeb.InputFaultView`). Not
+  dismissable: it goes when the inputs are re-enabled or the controller reconnects.
+  """
+  attr :items, :list, default: []
+
+  def input_fault_banner(assigns) do
+    assigns = assign(assigns, :first, List.first(assigns.items))
+
+    ~H"""
+    <div
+      :if={@items != []}
+      id="input-fault-banner"
+      class="bg-base-200 border-b border-base-300 text-base-content px-4 sm:px-8"
+      role="alert"
+    >
+      <div class="max-w-2xl mx-auto py-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+        <div class="flex min-w-0 items-center gap-3">
+          <.icon name="hero-exclamation-triangle" class="w-5 h-5 flex-shrink-0 text-error" />
+          <p :if={length(@items) == 1} class="min-w-0 break-words text-sm">
+            <span class="font-medium">{@first.name}</span>
+            <span :if={@first.device_name}>on {@first.device_name}</span>
+            {if @first.recovered,
+              do: "looks right again and can be re-enabled.",
+              else: "is disabled for this session: wiring fault."}
+          </p>
+          <p :if={length(@items) > 1} class="min-w-0 break-words text-sm">
+            <span class="font-medium">{length(@items)} inputs are disabled</span>
+            for this session because of wiring faults.
+          </p>
+        </div>
+
+        <.link
+          :if={@first.config_id}
+          navigate={~p"/configurations/#{@first.config_id}" <> "#inputs"}
+          class="btn btn-sm btn-ghost"
+        >
+          Review
+        </.link>
+      </div>
+    </div>
+    """
+  end
+
   @discord_url "https://discord.gg/d75tmjwUav"
 
   @doc """
@@ -155,8 +199,13 @@ defmodule TreninoWeb.NavComponents do
   attr :scanning, :boolean, default: false
   attr :current_path, :string, default: "/"
 
+  attr :input_faults, :list,
+    default: [],
+    doc: "inputs disabled by a wiring fault (TreninoWeb.InputFaultView items)"
+
   def nav_header(assigns) do
     ~H"""
+    <.input_fault_banner items={@input_faults} />
     <.app_version_update_banner update={@app_version_update} />
     <.firmware_update_banner update={@firmware_update} checking={@firmware_checking} />
     <header class="bg-base-200 border-b border-base-300 sticky top-0 z-50">

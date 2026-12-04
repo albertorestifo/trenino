@@ -18,6 +18,7 @@ defmodule Trenino.Hardware do
     Output
   }
 
+  alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Hardware.Input.Calibration
   alias Trenino.Hardware.Input.MatrixPin
   alias Trenino.Repo
@@ -1225,15 +1226,20 @@ defmodule Trenino.Hardware do
   @spec save_calibration(integer(), map(), keyword()) ::
           {:ok, Calibration.t()} | {:error, Ecto.Changeset.t() | :not_found}
   def save_calibration(input_id, attrs, opts \\ []) do
-    case Keyword.get(opts, :filter) do
-      nil ->
-        upsert_calibration(input_id, attrs)
+    result =
+      case Keyword.get(opts, :filter) do
+        nil ->
+          upsert_calibration(input_id, attrs)
 
-      {hysteresis, smoothing} ->
-        Repo.transact(fn ->
-          save_calibration_and_filter(input_id, attrs, hysteresis, smoothing)
-        end)
-    end
+        {hysteresis, smoothing} ->
+          Repo.transact(fn ->
+            save_calibration_and_filter(input_id, attrs, hysteresis, smoothing)
+          end)
+      end
+
+    # The wiring-fault checks use the calibrated range.
+    with {:ok, _} <- result, do: ConfigurationManager.calibration_changed()
+    result
   end
 
   defp save_calibration_and_filter(input_id, attrs, hysteresis, smoothing) do
