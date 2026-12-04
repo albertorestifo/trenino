@@ -141,7 +141,7 @@ defmodule TreninoWeb.FirmwareLive do
       # The port is already :uploading when the start event arrives.
       device:
         get_in(socket.assigns.active_uploads, [upload_id, :device]) ||
-          device_key(socket.assigns.nav_devices, port, [:connected, :uploading]),
+          captured_device(socket.assigns.nav_devices, port),
       status: status,
       percent: 0,
       message:
@@ -471,6 +471,15 @@ defmodule TreninoWeb.FirmwareLive do
       end
     end)
     |> Map.new()
+  end
+
+  # A port reserved before the device identified itself says nothing about
+  # which device it is; the error then goes to the first device that connects.
+  defp captured_device(devices, port) do
+    case device_key(devices, port, [:connected, :uploading]) do
+      {:port, _} -> nil
+      key -> key
+    end
   end
 
   # Identifies a device by its configuration; the board only when it has
