@@ -165,5 +165,47 @@ defmodule TreninoWeb.FirmwareLiveTest do
       view |> element("#detected-board button", "Change") |> render_click()
       assert has_element?(view, "#environment-selection-form")
     end
+
+    test "a known board without firmware in the release offers no update", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      html = show_devices(view, [device("COM3", board: "leonardo", board_source: :device)])
+
+      assert html =~ "No firmware for this board"
+      assert html =~ "Arduino Leonardo"
+      refute has_element?(view, ~s{button[phx-value-port="COM3"]})
+    end
+
+    test "the modal's board follows the device on the port", %{conn: conn} do
+      stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
+      {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
+      show_devices(view, [device("COM3", board: "uno", board_source: :usb)])
+      assert has_element?(view, "#detected-board", "Arduino Uno")
+
+      # Another board shows up on the same port, one the app cannot tell.
+      show_devices(view, [device("COM3", board: nil)])
+      refute has_element?(view, "#detected-board")
+      refute has_element?(view, ~s{#environment-selection-form option[selected][value="uno"]})
+    end
+
+    test "a board the user picked is not replaced", %{conn: conn} do
+      stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
+      {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
+      show_devices(view, [device("COM3", board: nil)])
+      render_hook(view, "select_environment", %{"environment" => "uno"})
+
+      show_devices(view, [device("COM3", board: nil, device_version: "3.5.1")])
+      assert has_element?(view, ~s{#environment-selection-form option[selected][value="uno"]})
+    end
+
+    test "a failed update's error stays with the device until it leaves", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM3", board: "uno")])
+      send(view.pid, {:upload_started, "u1", "COM3", "uno"})
+      send(view.pid, {:upload_failed, "u1", :wrong_board_type, "Wrong board"})
+      assert render(view) =~ "Wrong board"
+
+      refute show_devices(view, []) =~ "Wrong board"
+      refute show_devices(view, [device("COM3", board: "uno")]) =~ "Wrong board"
+    end
   end
 end

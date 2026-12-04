@@ -359,7 +359,7 @@ defmodule Trenino.Firmware.Uploader do
     case Enum.filter(new_ports, &Connection.bootloader_port?(Map.get(infos, &1))) do
       [] ->
         Enum.reject(new_ports, fn port ->
-          infos |> Map.get(port) |> BoardDetection.usb_ids() |> BoardDetection.from_usb_ids()
+          infos |> Map.get(port) |> BoardDetection.usb_ids() |> BoardDetection.sketch_usb_ids?()
         end)
 
       bootloaders ->

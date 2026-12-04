@@ -159,6 +159,16 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       assert :ok = Connection.release_upload_access("COM9", token_b)
     end
 
+    test "a disconnect during the upload leaves the port reserved" do
+      start_connection()
+
+      assert {:ok, token} = Connection.request_upload_access("COM9")
+      Connection.disconnect("COM9")
+      # Casts are handled in order, so this call sees the disconnect.
+      assert {:error, :upload_in_progress} = Connection.request_upload_access("COM9")
+      assert :ok = Connection.release_upload_access("COM9", token)
+    end
+
     test "an owner exiting releases only its own port" do
       start_connection()
       test_pid = self()

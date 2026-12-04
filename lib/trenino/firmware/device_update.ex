@@ -19,10 +19,22 @@ defmodule Trenino.Firmware.DeviceUpdate do
           board_name: String.t() | nil,
           board_source: Trenino.Firmware.BoardDetection.source() | nil,
           outdated?: boolean(),
+          no_firmware?: boolean(),
           file: FirmwareFile.t() | nil
         }
 
-  defstruct [:port, :version, :board, :board_name, :board_source, :file, outdated?: false]
+  # no_firmware? is true when the board is known but the release has no image
+  # for it: the device cannot be updated to this release at all.
+  defstruct [
+    :port,
+    :version,
+    :board,
+    :board_name,
+    :board_source,
+    :file,
+    outdated?: false,
+    no_firmware?: false
+  ]
 
   @doc """
   Plans the update of `device` to `release` (nil when there is no release).
@@ -36,9 +48,10 @@ defmodule Trenino.Firmware.DeviceUpdate do
       port: device.port,
       version: device.device_version,
       board: file && device.board,
-      board_name: file && board_name(device.board),
+      board_name: device.board && board_name(device.board),
       board_source: file && device.board_source,
       outdated?: outdated?(device.device_version, release),
+      no_firmware?: release != nil and device.board != nil and file == nil,
       file: file
     }
   end

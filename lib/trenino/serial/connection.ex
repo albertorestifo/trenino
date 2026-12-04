@@ -391,6 +391,11 @@ defmodule Trenino.Serial.Connection do
         # Not tracked or already cleaning up
         {:noreply, state}
 
+      # avrdude owns the port until the upload releases it; dropping it here
+      # would let discovery reopen it mid-flash.
+      %DeviceConnection{status: :uploading} ->
+        {:noreply, state}
+
       %DeviceConnection{pid: pid} = conn ->
         updated_state = State.put(state, DeviceConnection.mark_disconnecting(conn))
         start_async_cleanup(port, pid)
@@ -628,6 +633,12 @@ defmodule Trenino.Serial.Connection do
       monitor_ref: Process.monitor(owner),
       request_ref: request_ref
     }
+
+    # A stale owner (its port was dropped without a release) stops being watched.
+    case Map.get(state.upload_owners, port) do
+      %{monitor_ref: ref} -> Process.demonitor(ref, [:flush])
+      nil -> :ok
+    end
 
     owners = Map.put(state.upload_owners, port, upload_owner)
     {token, %State{State.put(state, updated_conn) | upload_owners: owners}}

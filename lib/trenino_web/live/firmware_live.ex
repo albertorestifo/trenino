@@ -22,6 +22,8 @@ defmodule TreninoWeb.FirmwareLive do
   def mount(_params, _session, socket) do
     releases = Firmware.list_releases(preload: [:firmware_files])
     upload_history = Firmware.list_upload_history(limit: 10, preload: [:firmware_file])
+    # Subscribe before reading the uploads, so none ends unseen in between.
+    if connected?(socket), do: Firmware.subscribe_uploads()
     uploads = Map.new(Firmware.current_uploads(), &{&1.upload_id, upload_entry(&1)})
 
     {:ok,
@@ -36,6 +38,7 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:selected_port, nil)
      |> assign(:selected_environment, nil)
      |> assign(:changing_board, false)
+     |> assign(:auto_environment, nil)
      |> assign(:show_upload_modal, false)
      |> assign(:upload_error, nil)
      |> assign(:show_older_releases, false)
@@ -44,7 +47,6 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:relist_ports, false)
      |> then(fn socket ->
        if connected?(socket) do
-         Firmware.subscribe_uploads()
          refresh_serial_ports(socket)
        else
          socket
@@ -88,13 +90,15 @@ defmodule TreninoWeb.FirmwareLive do
 
     # Auto-open upload modal if a port is specified and we have releases
     if port && !socket.assigns.show_upload_modal && !Enum.empty?(socket.assigns.releases) do
-      latest_release = hd(socket.assigns.releases)
+      latest_release =
+        latest_compatible_release(socket.assigns.releases) || hd(socket.assigns.releases)
 
       {:noreply,
        socket
        |> assign(:selected_release, latest_release)
        |> assign(:selected_port, port)
        |> assign(:selected_environment, nil)
+       |> assign(:auto_environment, nil)
        |> assign(:changing_board, false)
        |> assign(:show_upload_modal, true)
        |> detect_environment()}
@@ -105,8 +109,15 @@ defmodule TreninoWeb.FirmwareLive do
 
   @impl true
   def handle_info({:devices_updated, devices}, socket) do
+    ports = MapSet.new(devices, & &1.port)
+
     {:noreply,
-     socket |> assign(:nav_devices, devices) |> detect_environment() |> refresh_serial_ports()}
+     socket
+     |> assign(:nav_devices, devices)
+     # An error belongs to the device that had it, not to the next one on its port.
+     |> update(:device_errors, &Map.filter(&1, fn {port, _} -> MapSet.member?(ports, port) end))
+     |> detect_environment()
+     |> refresh_serial_ports()}
   end
 
   @impl true
@@ -130,7 +141,8 @@ defmodule TreninoWeb.FirmwareLive do
       environment: environment,
       status: status,
       percent: 0,
-      message: if(status == :queued, do: "Waiting for the board before it", else: "Starting...")
+      message:
+        if(status == :queued, do: "Waiting for another update to finish", else: "Starting...")
     }
 
     {:noreply,
@@ -177,7 +189,9 @@ defmodule TreninoWeb.FirmwareLive do
           socket
 
         socket.assigns.show_upload_modal and socket.assigns.selected_port == entry.port ->
-          assign(socket, :upload_error, message)
+          socket
+          |> assign(:upload_error, message)
+          |> update(:device_errors, &Map.put(&1, entry.port, message))
 
         true ->
           update(socket, :device_errors, &Map.put(&1, entry.port, message))
@@ -262,6 +276,7 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:selected_release, release)
      |> assign(:selected_port, nil)
      |> assign(:selected_environment, nil)
+     |> assign(:auto_environment, nil)
      |> assign(:changing_board, false)
      |> assign(:show_upload_modal, true)
      |> assign(:upload_error, nil)
@@ -283,6 +298,7 @@ defmodule TreninoWeb.FirmwareLive do
        socket
        |> assign(:selected_port, port)
        |> assign(:selected_environment, nil)
+       |> assign(:auto_environment, nil)
        |> assign(:changing_board, false)
        |> detect_environment()}
     else
@@ -326,12 +342,13 @@ defmodule TreninoWeb.FirmwareLive do
       %DeviceUpdate{file: %FirmwareFile{}} = plan when release != nil ->
         {:noreply, start_device_update(socket, release, plan)}
 
-      _ when release != nil ->
+      %DeviceUpdate{no_firmware?: false} when release != nil ->
         {:noreply,
          socket
          |> assign(:selected_release, release)
          |> assign(:selected_port, port)
          |> assign(:selected_environment, nil)
+         |> assign(:auto_environment, nil)
          |> assign(:changing_board, false)
          |> assign(:show_upload_modal, true)
          |> assign(:upload_error, nil)
@@ -437,7 +454,10 @@ defmodule TreninoWeb.FirmwareLive do
       status: upload.status,
       percent: 0,
       message:
-        if(upload.status == :queued, do: "Waiting for the board before it", else: "Uploading...")
+        if(upload.status == :queued,
+          do: "Waiting for another update to finish",
+          else: "Uploading..."
+        )
     }
   end
 
@@ -469,18 +489,24 @@ defmodule TreninoWeb.FirmwareLive do
   defp maybe_close_modal_for(socket, nil), do: socket
 
   # Fills in the board of the port chosen in the upload modal when the device
-  # is known, unless the user chose to pick it themselves.
-  defp detect_environment(
-         %{assigns: %{show_upload_modal: true, selected_environment: nil}} = socket
-       ) do
-    %{selected_release: release, selected_port: port, changing_board: changing?} = socket.assigns
+  # is known, unless the user chose to pick it themselves. A board filled in
+  # this way follows the device: when another board appears on the port, or
+  # the device reports a board other than its USB id suggested, it changes
+  # (or clears) with it. A board the user picked is never replaced.
+  defp detect_environment(%{assigns: %{show_upload_modal: true, changing_board: false}} = socket) do
+    %{selected_release: release, selected_port: port} = socket.assigns
+    %{selected_environment: selected, auto_environment: auto} = socket.assigns
 
-    with false <- changing?,
-         %DeviceUpdate{board: board} when is_binary(board) <-
-           modal_plan(socket.assigns, release, port) do
-      assign(socket, :selected_environment, board)
+    detected =
+      case modal_plan(socket.assigns, release, port) do
+        %DeviceUpdate{board: board} -> board
+        nil -> nil
+      end
+
+    if selected == nil or selected == auto do
+      assign(socket, selected_environment: detected, auto_environment: detected)
     else
-      _ -> socket
+      socket
     end
   end
 
@@ -765,6 +791,8 @@ defmodule TreninoWeb.FirmwareLive do
               >
                 Cancel
               </button>
+            <% @plan.no_firmware? -> %>
+              <.status_chip kind={:warn} label="No firmware for this board" />
             <% @plan.outdated? -> %>
               <button
                 phx-click="update_device"
@@ -775,6 +803,8 @@ defmodule TreninoWeb.FirmwareLive do
                   do: "Update to v#{@target_version}",
                   else: "Choose board and update"}
               </button>
+            <% @plan.version == nil -> %>
+              <.status_chip kind={:muted} label="Version unknown" />
             <% true -> %>
               <.status_chip kind={:ok} label="Up to date" />
           <% end %>
