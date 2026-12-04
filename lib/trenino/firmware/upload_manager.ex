@@ -26,6 +26,13 @@ defmodule Trenino.Firmware.UploadManager do
   # Pause between two touch uploads, so the board flashed first has dropped
   # its bootloader port and re-enumerated before the next touch.
   @touch_gap_ms 2_000
+  # After a touch upload that did not finish cleanly (bootloader not found,
+  # cancelled, timed out, failed), its board may still be in, or about to
+  # show up in, its bootloader: the Caterina bootloader stays up to 8 seconds
+  # after the touch, and Windows can list its port late. Its port appearing
+  # while the next board waits for its own bootloader would get the next
+  # board's image, so wait until it has surely gone.
+  @touch_gap_after_failure_ms 10_000
 
   defmodule State do
     @moduledoc false
@@ -153,7 +160,7 @@ defmodule Trenino.Firmware.UploadManager do
     case Map.get(state.uploads, upload_id) do
       %{status: :running} = upload ->
         do_cancel_upload(upload)
-        {:reply, :ok, finish(state, upload)}
+        {:reply, :ok, finish(state, upload, false)}
 
       %{status: :queued} = upload ->
         broadcast({:upload_failed, upload_id, :cancelled, "Upload cancelled by user"})
@@ -181,7 +188,7 @@ defmodule Trenino.Firmware.UploadManager do
       %{} = upload ->
         Process.demonitor(ref, [:flush])
         handle_upload_result(upload, result)
-        {:noreply, finish(state, upload)}
+        {:noreply, finish(state, upload, match?({:ok, _}, result))}
 
       nil ->
         {:noreply, state}
@@ -194,7 +201,7 @@ defmodule Trenino.Firmware.UploadManager do
     case find_by_ref(state, ref) do
       %{} = upload ->
         handle_upload_crash(upload, reason)
-        {:noreply, finish(state, upload)}
+        {:noreply, finish(state, upload, false)}
 
       nil ->
         {:noreply, state}
@@ -208,7 +215,7 @@ defmodule Trenino.Firmware.UploadManager do
         Logger.warning("Upload timed out: #{upload_id}")
         report_upload_failure("firmware_upload_failed", upload, :timeout, %{})
         do_cancel_upload(upload, :timeout, Uploader.error_message(:timeout))
-        {:noreply, finish(state, upload)}
+        {:noreply, finish(state, upload, false)}
 
       _ ->
         {:noreply, state}
@@ -301,22 +308,24 @@ defmodule Trenino.Firmware.UploadManager do
     }
   end
 
-  # A running upload ended. After a touch upload, the next queued one starts
-  # once the pause has passed.
-  defp finish(%State{} = state, upload) do
+  # A running upload ended. After a touch upload no other touch upload starts
+  # until the pause has passed (one requested meanwhile is queued); then the
+  # next queued one starts.
+  defp finish(%State{} = state, upload, clean?) do
     state = %State{state | uploads: Map.delete(state.uploads, upload.upload_id)}
 
-    if upload.touch? and state.queue != [] do
-      Process.send_after(
-        self(),
-        :touch_gap_over,
-        Application.get_env(:trenino, :upload_touch_gap_ms, @touch_gap_ms)
-      )
-
+    if upload.touch? do
+      Process.send_after(self(), :touch_gap_over, touch_gap_ms(clean?))
       %State{state | touch_gap?: true}
     else
       state
     end
+  end
+
+  defp touch_gap_ms(true), do: Application.get_env(:trenino, :upload_touch_gap_ms, @touch_gap_ms)
+
+  defp touch_gap_ms(false) do
+    Application.get_env(:trenino, :upload_touch_gap_after_failure_ms, @touch_gap_after_failure_ms)
   end
 
   defp start_next_queued(%State{queue: []} = state), do: state

@@ -41,9 +41,19 @@ defmodule Trenino.Firmware.BoardDetection do
   reported none or an id this app does not know.
   """
   @spec from_identity(atom() | nil) :: String.t() | nil
-  def from_identity(nil), do: nil
-  def from_identity(:unknown), do: nil
+  def from_identity(board) when board in [nil, :unknown, :unrecognized], do: nil
   def from_identity(board) when is_atom(board), do: Atom.to_string(board)
+
+  # Sketch ids of boards we do not build for, still never a bootloader.
+  @other_sketch_ids [{0x1B4F, 0x9204}]
+
+  @doc """
+  True if the USB id is a running sketch (not a bootloader) of a 32U4, Uno or
+  Mega board.
+  """
+  @spec sketch_usb_ids?({integer(), integer()} | nil) :: boolean()
+  def sketch_usb_ids?(usb_ids),
+    do: Map.has_key?(@usb_environments, usb_ids) or usb_ids in @other_sketch_ids
 
   @doc """
   The environment named by a port's USB vendor and product id, or nil.
@@ -56,9 +66,15 @@ defmodule Trenino.Firmware.BoardDetection do
 
   @doc """
   Picks the most reliable source: the device's own report, then its USB id.
+
+  A board id this app does not know (newer firmware for a newer board) is
+  never second-guessed from the USB id: boards share USB ids, so the guess
+  could name the wrong one.
   """
   @spec detect(atom() | nil, {integer(), integer()} | nil) ::
           {String.t(), source()} | nil
+  def detect(:unrecognized, _usb_ids), do: nil
+
   def detect(identity_board, usb_ids) do
     case {from_identity(identity_board), from_usb_ids(usb_ids)} do
       {env, _} when is_binary(env) -> {env, :device}

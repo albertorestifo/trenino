@@ -5,8 +5,9 @@ defmodule Trenino.Serial.Protocol.IdentityResponse do
   was built for.
 
   `board` is nil for the 12-byte form, the board's PlatformIO environment as
-  an atom for a known id, and `:unknown` for id 0 or an id this app does not
-  know yet.
+  an atom for a known id, `:unknown` for id 0 (an image built without a board
+  id) and `:unrecognized` for an id this app does not know yet. Bytes after
+  the board are ignored, so the response can grow.
   """
 
   alias Trenino.Serial.Protocol.Message
@@ -36,6 +37,7 @@ defmodule Trenino.Serial.Protocol.IdentityResponse do
           | :due
           | :esp32dev
           | :unknown
+          | :unrecognized
 
   @type t() :: %__MODULE__{
           request_id: integer(),
@@ -69,8 +71,7 @@ defmodule Trenino.Serial.Protocol.IdentityResponse do
   def decode_body(
         <<request_id::little-32-unsigned, major::8-unsigned, minor::8-unsigned, patch::8-unsigned,
           config_id::little-32-unsigned, rest::binary>>
-      )
-      when byte_size(rest) <= 1 do
+      ) do
     {:ok,
      %__MODULE__{
        request_id: request_id,
@@ -82,8 +83,9 @@ defmodule Trenino.Serial.Protocol.IdentityResponse do
 
   def decode_body(_), do: {:error, :invalid_message}
 
-  defp decode_board(<<id::8-unsigned>>), do: Map.get(@boards, id, :unknown)
   defp decode_board(<<>>), do: nil
+  defp decode_board(<<0, _rest::binary>>), do: :unknown
+  defp decode_board(<<id::8-unsigned, _rest::binary>>), do: Map.get(@boards, id, :unrecognized)
 
   defp parse_version(version) when is_binary(version) do
     [major, minor, patch] =

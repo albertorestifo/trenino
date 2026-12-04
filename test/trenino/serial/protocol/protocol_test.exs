@@ -100,19 +100,21 @@ defmodule Trenino.Serial.ProtocolTest do
                IdentityResponse.decode_body(body)
     end
 
-    test "a board id this app does not know, or 0, decodes as :unknown" do
+    test "board id 0 decodes as :unknown, an id this app does not know as :unrecognized" do
       base = <<0x78, 0x56, 0x34, 0x12, 0x03, 0x06, 0x00, 0xEF, 0xBE, 0xAD, 0xDE>>
 
       assert {:ok, %IdentityResponse{board: :unknown}} =
                IdentityResponse.decode_body(base <> <<0>>)
 
-      assert {:ok, %IdentityResponse{board: :unknown}} =
+      assert {:ok, %IdentityResponse{board: :unrecognized}} =
                IdentityResponse.decode_body(base <> <<200>>)
     end
 
-    test "rejects more than one trailing byte" do
+    test "ignores bytes after the board, so the response can grow" do
       body = <<0x78, 0x56, 0x34, 0x12, 0x03, 0x06, 0x00, 0xEF, 0xBE, 0xAD, 0xDE, 0x05, 0x00>>
-      assert IdentityResponse.decode_body(body) == {:error, :invalid_message}
+
+      assert {:ok, %IdentityResponse{board: :nanoatmega328new}} =
+               IdentityResponse.decode_body(body)
     end
 
     test "roundtrip with every board" do

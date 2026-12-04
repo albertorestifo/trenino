@@ -23,14 +23,16 @@ defmodule Trenino.Firmware.UploadManagerParallelTest do
     stub(Trenino.Firmware.Avrdude, :conf_path, fn -> {:error, :not_found} end)
     load_test_devices()
 
-    previous_gap = Application.get_env(:trenino, :upload_touch_gap_ms)
-    Application.put_env(:trenino, :upload_touch_gap_ms, 0)
+    for key <- [:upload_touch_gap_ms, :upload_touch_gap_after_failure_ms] do
+      previous = Application.get_env(:trenino, key)
+      Application.put_env(:trenino, key, 0)
 
-    on_exit(fn ->
-      if previous_gap,
-        do: Application.put_env(:trenino, :upload_touch_gap_ms, previous_gap),
-        else: Application.delete_env(:trenino, :upload_touch_gap_ms)
-    end)
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:trenino, key, previous),
+          else: Application.delete_env(:trenino, key)
+      end)
+    end
 
     {:ok, release} =
       Firmware.create_release(%{
@@ -185,5 +187,48 @@ defmodule Trenino.Firmware.UploadManagerParallelTest do
     send(runner_c, :finish)
     assert_receive {:upload_completed, ^id_a, _}
     assert_receive {:upload_completed, ^id_c, _}, 2_000
+  end
+
+  # A board whose touch upload failed may still bring up its bootloader late;
+  # the next touch board must not start until it has surely gone.
+  test "waits the longer pause after a failed touch upload", %{files: files} do
+    Application.put_env(:trenino, :upload_touch_gap_after_failure_ms, 300)
+    test_pid = self()
+    leonardo = files["leonardo"].id
+
+    stub(AvrdudeRunner, :run, fn _path, args, _cb ->
+      port = Enum.at(args, Enum.find_index(args, &(&1 == "-P")) + 1)
+      send(test_pid, {:avrdude_running, port, System.monotonic_time(:millisecond)})
+
+      if port == "/dev/tty.gap-a",
+        do: {:error, AvrdudeFixtures.permission_denied()},
+        else: {:ok, AvrdudeFixtures.successful_upload()}
+    end)
+
+    assert {:ok, id_a} = UploadManager.start_upload("/dev/tty.gap-a", "leonardo", leonardo)
+    assert {:ok, id_b} = UploadManager.start_upload("/dev/tty.gap-b", "leonardo", leonardo)
+
+    assert_receive {:upload_failed, ^id_a, _, _}, 2_000
+    failed_at = System.monotonic_time(:millisecond)
+    assert_receive {:avrdude_running, "/dev/tty.gap-b", started_at}, 2_000
+    assert started_at - failed_at >= 250
+    assert_receive {:upload_completed, ^id_b, _}, 2_000
+  end
+
+  test "a touch upload asked for during the pause waits for it", %{files: files} do
+    Application.put_env(:trenino, :upload_touch_gap_ms, 300)
+    stub_blocking_avrdude()
+    leonardo = files["leonardo"].id
+
+    assert {:ok, id_a} = UploadManager.start_upload("/dev/tty.pause-a", "leonardo", leonardo)
+    assert_receive {:avrdude_running, _, runner_a}, 2_000
+    send(runner_a, :finish)
+    assert_receive {:upload_completed, ^id_a, _}, 2_000
+
+    assert {:ok, id_b} = UploadManager.start_upload("/dev/tty.pause-b", "leonardo", leonardo)
+    assert_receive {:upload_queued, ^id_b, _, _}
+    assert_receive {:avrdude_running, "/dev/tty.pause-b", runner_b}, 2_000
+    send(runner_b, :finish)
+    assert_receive {:upload_completed, ^id_b, _}, 2_000
   end
 end

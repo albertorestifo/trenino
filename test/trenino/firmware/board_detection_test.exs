@@ -18,6 +18,10 @@ defmodule Trenino.Firmware.BoardDetectionTest do
       assert BoardDetection.detect(nil, {0x2341, 0x0042}) == {"megaatmega2560", :usb}
     end
 
+    test "a board id the app does not know is not second-guessed from the USB id" do
+      assert BoardDetection.detect(:unrecognized, {0x2341, 0x8036}) == nil
+    end
+
     test "leaves shared USB-serial chips and bootloaders unknown" do
       # CH340, as on most Nano clones
       assert BoardDetection.detect(nil, {0x1A86, 0x7523}) == nil
