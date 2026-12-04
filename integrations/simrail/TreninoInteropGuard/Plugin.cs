@@ -20,15 +20,15 @@ namespace TreninoInteropGuard;
 /// </summary>
 public sealed class Plugin : MelonPlugin
 {
-    public const string GuardVersion = "1.0.0";
-    private const string HookType = "Il2CppInterop.Runtime.Injection.Hooks.Class_GetFieldDefaultValue_Hook";
+    public const string GuardVersion = "1.0.1";
 
     internal static MelonLogger.Instance? Log;
 
     public override void OnPreInitialization()
     {
         Log = LoggerInstance;
-        var target = AccessTools.TypeByName(HookType)?.GetMethod("FindTargetMethod");
+        // Not AccessTools.TypeByName: it enumerates types and locks Il2CppAssemblies (see HookLocator).
+        var target = HookLocator.FindTargetMethod(AppDomain.CurrentDomain.GetAssemblies());
         if (target == null)
         {
             LoggerInstance.Warning("Il2CppInterop hook type not found; nothing to guard");

@@ -174,6 +174,18 @@ It reproduces with a bare loader: upstream is
 [BepInEx/Il2CppInterop#284](https://github.com/BepInEx/Il2CppInterop/issues/284).
 `TreninoInteropGuard` (plugin) applies the reachability check before the hook is installed.
 
+## The guard must not load Il2CppAssemblies (2026-12-04)
+
+After the SimRail update of 2026-11-27, MelonLoader aborted on every start:
+`UnauthorizedAccessException` deleting `MelonLoader\Il2CppAssemblies\Il2Cppmscorlib.dll` while
+regenerating the interop assemblies. The guard runs first (`OnPreInitialization`) and found the
+hook type with Harmony's `AccessTools.TypeByName`, which enumerates every loaded assembly's types.
+`Il2CppInterop.Runtime` references `Il2Cppmscorlib`, so that loaded the old file and locked it. It
+only shows when the game updates (no regeneration otherwise). The guard now takes the type from
+`Il2CppInterop.Runtime` by name (`HookLocator`), and a test fails if that requests any `Il2Cpp*`
+assembly. The update also moved the functions: the wrong first hit is now `0x299A50`, the real one
+`0x55CFF0`; the reachability check still picks it out.
+
 ## Open questions
 
 - The EN57 and Traxx profiles were captured before the bridge reported `stable` and
