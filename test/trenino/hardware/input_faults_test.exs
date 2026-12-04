@@ -128,13 +128,29 @@ defmodule Trenino.Hardware.InputFaultsTest do
       assert {:fault, _, 500} = InputFaults.confirm(t, 0, token)
     end
 
-    test "a check whose timer never fired starts over" do
+    test "a check whose timer was skipped starts over" do
       t = tracker([adc(0, 200, 800)])
-      {:suspect, t, _lost} = InputFaults.value(t, 0, 950, 0)
-      assert {:suspect, t, nil} = InputFaults.value(t, 0, 950, 100)
-      assert {:suspect, t, token} = InputFaults.value(t, 0, 1023, 2_000)
+      {:suspect, t, skipped} = InputFaults.value(t, 0, 950, 0)
+      assert {:suspect, t, nil} = InputFaults.value(t, 0, 950, 5_000)
+      t = InputFaults.skip_check(t, 0, skipped)
+      assert {:suspect, t, token} = InputFaults.value(t, 0, 1023, 5_100)
       assert is_reference(token)
+      assert {:none, t} = InputFaults.confirm(t, 0, skipped)
       assert {:fault, _, _} = InputFaults.confirm(t, 0, token)
+    end
+
+    test "12-bit inputs get rails scaled to their range" do
+      assert %{0 => %{low_rail: 200, high_rail: 3895}} =
+               InputFaults.rail_limits([
+                 %{
+                   adc(0, 800, 3200)
+                   | calibration: %Calibration{
+                       min_value: 800,
+                       max_value: 3200,
+                       max_hardware_value: 4095
+                     }
+                 }
+               ])
     end
 
     test "a value back in range before the check cancels it" do

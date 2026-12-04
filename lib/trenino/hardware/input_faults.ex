@@ -37,6 +37,7 @@ defmodule Trenino.Hardware.InputFaults do
   # Counts from the end of the ADC range that count as "at the rail". Wide, because the
   # device's filter can settle a few counts short of the rail (heavy smoothing stops
   # at 1017-1019); a watched calibration ends at least @margin from it anyway.
+  # Counts for a 10-bit ADC; scaled to the input's range.
   @rail 50
   # A rail is only watched when the calibrated range stays this far from it, which
   # leaves at least 100 counts past the calibrated end for a lever that goes further.
@@ -71,9 +72,15 @@ defmodule Trenino.Hardware.InputFaults do
   defmodule Suspect do
     @moduledoc false
     # One episode of values past the calibrated end, being checked.
-    @type t :: %__MODULE__{token: reference(), since: integer(), value: integer()}
+    # skipped: its timer fired during a calibration, so the next value starts over.
+    @type t :: %__MODULE__{
+            token: reference(),
+            since: integer(),
+            value: integer(),
+            skipped: boolean()
+          }
     @enforce_keys [:token, :since, :value]
-    defstruct [:token, :since, :value]
+    defstruct [:token, :since, :value, skipped: false]
   end
 
   # pin => calibrated range and the rails watched (nil: not watched)
@@ -156,10 +163,12 @@ defmodule Trenino.Hardware.InputFaults do
     %{
       lo: lo,
       hi: hi,
-      low_rail: if(lo >= @margin, do: @rail),
-      high_rail: if(hi <= max_hw - @margin, do: max_hw - @rail)
+      low_rail: if(lo >= scaled(@margin, max_hw), do: scaled(@rail, max_hw)),
+      high_rail: if(hi <= max_hw - scaled(@margin, max_hw), do: max_hw - scaled(@rail, max_hw))
     }
   end
+
+  defp scaled(counts, max_hw), do: div(counts * max_hw, 1023)
 
   @doc "Faults by pin."
   @spec faults(t()) :: %{integer() => Fault.t()}
@@ -262,7 +271,7 @@ defmodule Trenino.Hardware.InputFaults do
   defp suspect(state, pin, value, now) do
     case Map.fetch(state.suspects, pin) do
       # A check is under way (one whose timer was skipped is started over).
-      {:ok, %Suspect{since: since} = suspect} when now - since <= @confirm_ms * 2 ->
+      {:ok, %Suspect{skipped: false} = suspect} ->
         suspects = Map.put(state.suspects, pin, %{suspect | value: value})
         {:suspect, %{state | suspects: suspects}, nil}
 
@@ -327,6 +336,18 @@ defmodule Trenino.Hardware.InputFaults do
     case Enum.filter(history, fn {at, _} -> at >= since - @anchor_ms end) do
       [] -> newest
       recent -> recent |> List.last() |> elem(1)
+    end
+  end
+
+  @doc "The timer of check `token` fired while checks were held: start over on the next value."
+  @spec skip_check(t(), integer(), reference()) :: t()
+  def skip_check(%__MODULE__{} = state, pin, token) do
+    case Map.fetch(state.suspects, pin) do
+      {:ok, %Suspect{token: ^token} = suspect} ->
+        %{state | suspects: Map.put(state.suspects, pin, %{suspect | skipped: true})}
+
+      _ ->
+        state
     end
   end
 

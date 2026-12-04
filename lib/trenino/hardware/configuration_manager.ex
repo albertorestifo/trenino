@@ -410,7 +410,7 @@ defmodule Trenino.Hardware.ConfigurationManager do
       # A calibration that started meanwhile wins: its values pass and end the check.
       {:ok, tracker} ->
         if Map.has_key?(state.held, {port, pin}),
-          do: {:noreply, state},
+          do: {:noreply, put_tracker(state, port, InputFaults.skip_check(tracker, pin, token))},
           else: {:noreply, confirm_input_fault(state, port, pin, tracker, token)}
 
       :error ->
@@ -660,19 +660,24 @@ defmodule Trenino.Hardware.ConfigurationManager do
     state
   end
 
-  # A hold for one device ends when another device shows up on its port.
+  # A hold for one device ends when another device shows up on its port. A hold taken
+  # while the port's device was unknown belongs to the first one that shows up.
   defp drop_foreign_holds(held, config_ids) do
     held
     |> Map.new(fn {{port, _pin} = key, holds} ->
-      {kept, dropped} = Enum.split_with(holds, &same_device?(&1, Map.fetch(config_ids, port)))
+      now = Map.fetch(config_ids, port)
+      holds = Enum.map(holds, &claim_hold(&1, now))
+      {kept, dropped} = Enum.split_with(holds, &same_device?(&1, now))
       Enum.each(dropped, fn {ref, _} -> Process.demonitor(ref, [:flush]) end)
       {key, kept}
     end)
     |> Map.reject(fn {_, holds} -> holds == [] end)
   end
 
-  # A port with no device now keeps its holds (a USB blip); so does a hold taken
-  # before the device's config id was known.
+  defp claim_hold({ref, nil}, {:ok, config_id}), do: {ref, config_id}
+  defp claim_hold(hold, _now), do: hold
+
+  # A port with no device now keeps its holds (a USB blip).
   defp same_device?({_ref, nil}, _now), do: true
   defp same_device?({_ref, _config_id}, :error), do: true
   defp same_device?({_ref, config_id}, {:ok, now}), do: config_id == now
