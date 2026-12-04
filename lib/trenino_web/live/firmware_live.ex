@@ -138,7 +138,10 @@ defmodule TreninoWeb.FirmwareLive do
       environment: environment,
       # Which device this is, taken while it is still connected: by the time
       # an upload fails its port has already dropped off the device list.
-      device: device_key(socket.assigns.nav_devices, port),
+      # The port is already :uploading when the start event arrives.
+      device:
+        get_in(socket.assigns.active_uploads, [upload_id, :device]) ||
+          device_key(socket.assigns.nav_devices, port, [:connected, :uploading]),
       status: status,
       percent: 0,
       message:
@@ -473,8 +476,8 @@ defmodule TreninoWeb.FirmwareLive do
   # Identifies a device by its configuration; the board only when it has
   # none, since a board guessed from the USB id can change once the device
   # reports its own.
-  defp device_key(devices, port) do
-    case Enum.find(devices, &(&1.port == port and &1.status == :connected)) do
+  defp device_key(devices, port, statuses \\ [:connected]) do
+    case Enum.find(devices, &(&1.port == port and &1.status in statuses)) do
       %{device_config_id: config_id} when is_integer(config_id) and config_id != 0 ->
         {:config, config_id}
 

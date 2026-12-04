@@ -385,6 +385,17 @@ defmodule Trenino.Firmware.UploadManager do
     end
   end
 
+  # The serial connection can be restarting; the manager must outlive that,
+  # or every other running upload would lose its bookkeeping. A restarted
+  # connection holds no reservation, so there is nothing left to release.
+  defp release_port(upload) do
+    Connection.release_upload_access(upload.port, upload.release_token)
+  catch
+    :exit, reason ->
+      Logger.warning("Could not release #{upload.port} after its upload: #{inspect(reason)}")
+      :ok
+  end
+
   defp run_upload(upload_id, port, environment, file) do
     progress_callback = fn percent, message ->
       broadcast({:upload_progress, upload_id, percent, message})
@@ -405,7 +416,7 @@ defmodule Trenino.Firmware.UploadManager do
     if upload.task_ref, do: Process.demonitor(upload.task_ref, [:flush])
 
     # Release the port
-    Connection.release_upload_access(upload.port, upload.release_token)
+    release_port(upload)
 
     # Update history
     case Firmware.get_upload_history(upload.upload_id) do
@@ -419,7 +430,7 @@ defmodule Trenino.Firmware.UploadManager do
 
   defp handle_upload_result(upload, {:ok, %{duration_ms: duration_ms, output: output}}) do
     # Release the port
-    Connection.release_upload_access(upload.port, upload.release_token)
+    release_port(upload)
 
     # Update history
     case Firmware.get_upload_history(upload.upload_id) do
@@ -432,7 +443,7 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   defp handle_upload_result(upload, {:error, reason, output}) do
-    Connection.release_upload_access(upload.port, upload.release_token)
+    release_port(upload)
 
     error_message = Uploader.error_message(reason)
 
@@ -457,7 +468,7 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   defp handle_upload_crash(upload, reason) do
-    Connection.release_upload_access(upload.port, upload.release_token)
+    release_port(upload)
 
     case Firmware.get_upload_history(upload.upload_id) do
       {:ok, history} -> Firmware.fail_upload(history, "Task crashed: #{inspect(reason)}", nil)
