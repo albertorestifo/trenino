@@ -9,15 +9,23 @@ defmodule Trenino.Hardware.InputFaults do
     * the values themselves: a calibrated ADC input that reads the very end of the
       ADC range, well outside the range it was calibrated over. A pot whose ground
       wire is off reads the top rail (`:stuck_high`); one whose 5 V wire is off reads
-      0 (`:stuck_low`). Only a value that stays there for `confirm_ms/0` counts, and
-      values out there are held back meanwhile, so a broken wire never moves a lever
-      to its end. A lever cannot reach those values while wired, because they lie
-      past the ends of its calibrated travel.
+      0 (`:stuck_low`).
+
+  Any value past the calibrated end (plus a small tolerance) on a watched side is
+  held back while it is checked, because the device's filter ramps towards the rail
+  over several values. After `confirm_ms/0`:
+
+    * still at the rail: a fault. The values from just before the episode tell where
+      the lever was, so consumers can be put back there (`confirm/3` returns it);
+    * past the end but not at the rail: the lever really goes further than it was
+      calibrated to. The latest value is released, and values past that end pass
+      until the input is back inside its range.
 
   A faulty input is disabled for the session: its values are dropped. It is
   `recovered` once its signal looks right again (the device reports it works, or a
-  value inside the range arrives), and then the user can re-enable it. Reconnecting
-  the controller or applying its configuration starts over.
+  value inside the range arrives), and then the user can re-enable it. A rail fault
+  can be re-enabled at once (the calibration may be partial): its rails are then no
+  longer watched until the next calibration, apply or reconnect.
 
   Pure data; `Trenino.Hardware.ConfigurationManager` keeps one per port.
   """
@@ -29,7 +37,13 @@ defmodule Trenino.Hardware.InputFaults do
   # Counts from the end of the ADC range that count as "at the rail".
   @rail 3
   # A rail is only watched when the calibrated range stays this far from it.
-  @margin 30
+  @margin 100
+  # Counts past a calibrated end that still count as inside the range.
+  @tolerance 20
+  # How far back, before an episode starts, the restore value is taken from, and how
+  # long passed values are kept for it (ms).
+  @anchor_ms 150
+  @history_ms 250
 
   defmodule Fault do
     @moduledoc "One disabled input."
@@ -45,18 +59,46 @@ defmodule Trenino.Hardware.InputFaults do
     @spec device_reported?(t()) :: boolean()
     def device_reported?(%__MODULE__{reason: reason}),
       do: reason in [:open, :no_response, :unknown]
+
+    @doc "True when the user can re-enable the input now."
+    @spec reenablable?(t()) :: boolean()
+    def reenablable?(%__MODULE__{} = fault), do: fault.recovered or not device_reported?(fault)
   end
 
-  # limits: pin => %{low: rail value or nil, high: rail value or nil}
-  @type limits :: %{integer() => %{low: integer() | nil, high: integer() | nil}}
+  defmodule Suspect do
+    @moduledoc false
+    # One episode of values past the calibrated end, being checked.
+    @type t :: %__MODULE__{token: reference(), since: integer(), value: integer()}
+    @enforce_keys [:token, :since, :value]
+    defstruct [:token, :since, :value]
+  end
+
+  # pin => calibrated range and the rails watched (nil: not watched)
+  @type limit :: %{
+          lo: integer(),
+          hi: integer(),
+          low_rail: integer() | nil,
+          high_rail: integer() | nil
+        }
+  @type limits :: %{integer() => limit()}
+
+  @type zone :: :stuck_high | :stuck_low | :beyond_high | :beyond_low | nil
 
   @type t :: %__MODULE__{
           faults: %{integer() => Fault.t()},
-          suspects: %{integer() => :stuck_high | :stuck_low},
+          suspects: %{integer() => Suspect.t()},
+          history: %{integer() => [{integer(), integer()}]},
+          released: MapSet.t(integer()),
+          unwatched: MapSet.t(integer()),
           limits: limits() | nil
         }
 
-  defstruct faults: %{}, suspects: %{}, limits: nil
+  defstruct faults: %{},
+            suspects: %{},
+            history: %{},
+            released: MapSet.new(),
+            unwatched: MapSet.new(),
+            limits: nil
 
   @doc "How long a value must stay at a rail to count as a fault."
   @spec confirm_ms() :: pos_integer()
@@ -72,9 +114,17 @@ defmodule Trenino.Hardware.InputFaults do
   @spec put_limits(t(), limits()) :: t()
   def put_limits(%__MODULE__{} = faults, limits), do: %{faults | limits: limits}
 
-  @doc "Forget the rail limits, for a new calibration or configuration."
+  @doc "Forget the rail limits and the checks in progress, for a new calibration."
   @spec clear_limits(t()) :: t()
-  def clear_limits(%__MODULE__{} = faults), do: %{faults | limits: nil, suspects: %{}}
+  def clear_limits(%__MODULE__{} = faults),
+    do: %{
+      faults
+      | limits: nil,
+        suspects: %{},
+        history: %{},
+        released: MapSet.new(),
+        unwatched: MapSet.new()
+    }
 
   @doc """
   The rails watched for each input, from inputs with their calibration preloaded. Only
@@ -86,21 +136,23 @@ defmodule Trenino.Hardware.InputFaults do
           inputs,
         not cal.has_rollover and not cal.circular,
         is_integer(cal.min_value) and is_integer(cal.max_value),
-        limits = limits_for(cal, Input.max_raw_value(input)),
-        limits != %{low: nil, high: nil},
+        limit = limit_for(cal, Input.max_raw_value(input)),
+        limit.low_rail != nil or limit.high_rail != nil,
         into: %{} do
-      {input.pin, limits}
+      {input.pin, limit}
     end
   end
 
-  defp limits_for(%Calibration{} = cal, max_hw) do
+  defp limit_for(%Calibration{} = cal, max_hw) do
     max_hw = cal.max_hardware_value || max_hw
     lo = min(cal.min_value, cal.max_value)
     hi = max(cal.min_value, cal.max_value)
 
     %{
-      low: if(lo >= @margin, do: @rail),
-      high: if(hi <= max_hw - @margin, do: max_hw - @rail)
+      lo: lo,
+      hi: hi,
+      low_rail: if(lo >= @margin, do: @rail),
+      high_rail: if(hi <= max_hw - @margin, do: max_hw - @rail)
     }
   end
 
@@ -119,7 +171,9 @@ defmodule Trenino.Hardware.InputFaults do
   def device_report(%__MODULE__{} = state, pin, :ok) do
     case Map.fetch(state.faults, pin) do
       {:ok, %Fault{recovered: false} = fault} ->
-        if Fault.device_reported?(fault), do: recover(state, fault), else: {state, false}
+        if Fault.device_reported?(fault),
+          do: set_recovered(state, fault, true),
+          else: {state, false}
 
       _ ->
         {state, false}
@@ -132,96 +186,205 @@ defmodule Trenino.Hardware.InputFaults do
         {state, false}
 
       _ ->
-        fault = %Fault{pin: pin, reason: reason}
-
-        {%{
-           state
-           | faults: Map.put(state.faults, pin, fault),
-             suspects: Map.delete(state.suspects, pin)
-         }, true}
+        {put_fault(state, %Fault{pin: pin, reason: reason}), true}
     end
   end
 
   @doc """
-  A value arrived for `pin`. Returns:
+  A value arrived for `pin` at `now` (monotonic ms). Returns:
 
     * `{:pass, state}` - use it;
     * `{:drop, state, changed?}` - the input is disabled (`changed?` when this value
-      showed it recovered);
-    * `{:suspect, state, reason, new?}` - at a rail: hold it back, and when `new?`
-      check again after `confirm_ms/0` with `confirm/3`.
+      changed whether it looks recovered);
+    * `{:suspect, state, token}` - past the calibrated end: hold it back. When `token`
+      is a reference a new check started: call `confirm/3` with it after
+      `confirm_ms/0`.
 
   `checks?` false skips the rail check (while the input is being calibrated).
   """
-  @spec value(t(), integer(), integer(), boolean()) ::
-          {:pass, t()}
-          | {:drop, t(), boolean()}
-          | {:suspect, t(), :stuck_high | :stuck_low, boolean()}
-  def value(%__MODULE__{} = state, pin, value, checks? \\ true) do
+  @spec value(t(), integer(), integer(), integer(), boolean()) ::
+          {:pass, t()} | {:drop, t(), boolean()} | {:suspect, t(), reference() | nil}
+  def value(%__MODULE__{} = state, pin, value, now, checks? \\ true) do
     case Map.fetch(state.faults, pin) do
-      {:ok, %Fault{} = fault} ->
-        if not fault.recovered and not Fault.device_reported?(fault) and
-             rail(state, pin, value) == nil do
-          {state, changed} = recover(state, fault)
-          {:drop, state, changed}
-        else
-          {:drop, state, false}
-        end
-
-      :error ->
-        rail = if checks?, do: rail(state, pin, value)
-        check_rail(state, pin, rail)
+      {:ok, %Fault{} = fault} -> faulty_value(state, fault, value)
+      :error -> healthy_value(state, pin, value, now, checks?)
     end
   end
 
-  defp check_rail(state, pin, nil),
-    do: {:pass, %{state | suspects: Map.delete(state.suspects, pin)}}
+  # A rail fault looks recovered while the values are inside the range, and not
+  # while they are past it.
+  defp faulty_value(state, %Fault{} = fault, value) do
+    if Fault.device_reported?(fault) do
+      {:drop, state, false}
+    else
+      inside? = zone(state.limits, fault.pin, value) == nil
 
-  defp check_rail(state, pin, reason) do
-    new? = Map.get(state.suspects, pin) != reason
-    {:suspect, %{state | suspects: Map.put(state.suspects, pin, reason)}, reason, new?}
+      if inside? != fault.recovered do
+        {state, changed} = set_recovered(state, fault, inside?)
+        {:drop, state, changed}
+      else
+        {:drop, state, false}
+      end
+    end
+  end
+
+  defp healthy_value(state, pin, value, now, checks?) do
+    zone =
+      if checks? and not MapSet.member?(state.unwatched, pin),
+        do: zone(state.limits, pin, value)
+
+    cond do
+      zone == nil ->
+        state = %{
+          state
+          | suspects: Map.delete(state.suspects, pin),
+            released: MapSet.delete(state.released, pin)
+        }
+
+        {:pass, remember(state, pin, value, now)}
+
+      zone in [:beyond_high, :beyond_low] and MapSet.member?(state.released, pin) ->
+        {:pass, remember(state, pin, value, now)}
+
+      true ->
+        suspect(state, pin, value, now)
+    end
+  end
+
+  defp suspect(state, pin, value, now) do
+    case Map.fetch(state.suspects, pin) do
+      {:ok, %Suspect{} = suspect} ->
+        suspects = Map.put(state.suspects, pin, %{suspect | value: value})
+        {:suspect, %{state | suspects: suspects}, nil}
+
+      :error ->
+        token = make_ref()
+        suspect = %Suspect{token: token, since: now, value: value}
+        {:suspect, %{state | suspects: Map.put(state.suspects, pin, suspect)}, token}
+    end
+  end
+
+  # Passed values of watched pins, newest first, for the restore value.
+  defp remember(%__MODULE__{limits: limits} = state, pin, value, now)
+       when is_map_key(limits, pin) do
+    kept =
+      state.history
+      |> Map.get(pin, [])
+      |> Enum.take_while(fn {at, _} -> at >= now - @history_ms end)
+
+    %{state | history: Map.put(state.history, pin, [{now, value} | kept])}
+  end
+
+  defp remember(state, _pin, _value, _now), do: state
+
+  @doc """
+  `confirm_ms/0` after the check `token` of `pin` started. Returns:
+
+    * `{:fault, state, restore}` - the input stays at the rail: it is now faulty.
+      `restore` is the value from just before the episode (nil when unknown), to put
+      consumers back where the lever was;
+    * `{:release, state, value}` - past the end but not at the rail: pass `value`;
+    * `{:none, state}` - the check is over (the value came back, or a newer check runs).
+  """
+  @spec confirm(t(), integer(), reference()) ::
+          {:fault, t(), integer() | nil} | {:release, t(), integer()} | {:none, t()}
+  def confirm(%__MODULE__{} = state, pin, token) do
+    case Map.fetch(state.suspects, pin) do
+      {:ok, %Suspect{token: ^token} = suspect} ->
+        state = %{state | suspects: Map.delete(state.suspects, pin)}
+
+        case zone(state.limits, pin, suspect.value) do
+          reason when reason in [:stuck_high, :stuck_low] ->
+            restore = restore_value(Map.get(state.history, pin, []), suspect.since)
+            state = put_fault(state, %Fault{pin: pin, reason: reason})
+            {:fault, state, restore}
+
+          _ ->
+            state = %{state | released: MapSet.put(state.released, pin)}
+            {:release, state, suspect.value}
+        end
+
+      _ ->
+        {:none, state}
+    end
+  end
+
+  # The oldest passed value from the last @anchor_ms before the episode, or the last
+  # one passed when they are all older. The filter's ramp towards the rail passes a
+  # few values inside the range before it gets past the end; this skips them.
+  defp restore_value([], _since), do: nil
+
+  defp restore_value([{_, newest} | _] = history, since) do
+    case Enum.filter(history, fn {at, _} -> at >= since - @anchor_ms end) do
+      [] -> newest
+      recent -> recent |> List.last() |> elem(1)
+    end
   end
 
   @doc """
-  `confirm_ms/0` after a value at a rail: a fault if the input is still there.
-  Returns the new state and whether the faults changed.
+  Re-enable an input: a recovered one, or one with a rail fault (whose rails are then
+  no longer watched until the limits are reloaded).
   """
-  @spec confirm(t(), integer(), :stuck_high | :stuck_low) :: {t(), boolean()}
-  def confirm(%__MODULE__{} = state, pin, reason) do
-    if Map.get(state.suspects, pin) == reason and not faulty?(state, pin) do
-      fault = %Fault{pin: pin, reason: reason}
-
-      {%{
-         state
-         | faults: Map.put(state.faults, pin, fault),
-           suspects: Map.delete(state.suspects, pin)
-       }, true}
-    else
-      {state, false}
-    end
-  end
-
-  @doc "Re-enable a recovered input."
   @spec reenable(t(), integer()) :: {:ok, t()} | {:error, :not_faulty | :still_faulty}
   def reenable(%__MODULE__{} = state, pin) do
     case Map.fetch(state.faults, pin) do
-      {:ok, %Fault{recovered: true}} -> {:ok, %{state | faults: Map.delete(state.faults, pin)}}
-      {:ok, %Fault{}} -> {:error, :still_faulty}
-      :error -> {:error, :not_faulty}
+      {:ok, %Fault{recovered: true}} ->
+        {:ok, %{state | faults: Map.delete(state.faults, pin)}}
+
+      {:ok, %Fault{} = fault} ->
+        if Fault.device_reported?(fault) do
+          {:error, :still_faulty}
+        else
+          {:ok,
+           %{
+             state
+             | faults: Map.delete(state.faults, pin),
+               unwatched: MapSet.put(state.unwatched, pin)
+           }}
+        end
+
+      :error ->
+        {:error, :not_faulty}
     end
   end
 
-  defp recover(state, %Fault{} = fault) do
-    {%{state | faults: Map.put(state.faults, fault.pin, %{fault | recovered: true})}, true}
+  defp put_fault(state, %Fault{pin: pin} = fault) do
+    %{
+      state
+      | faults: Map.put(state.faults, pin, fault),
+        suspects: Map.delete(state.suspects, pin),
+        history: Map.delete(state.history, pin),
+        released: MapSet.delete(state.released, pin)
+    }
   end
 
-  defp rail(%__MODULE__{limits: limits}, pin, value) when is_map(limits) do
+  defp set_recovered(state, %Fault{} = fault, recovered) do
+    {%{state | faults: Map.put(state.faults, fault.pin, %{fault | recovered: recovered})}, true}
+  end
+
+  @spec zone(limits() | nil, integer(), integer()) :: zone()
+  defp zone(limits, pin, value) when is_map(limits) do
     case Map.get(limits, pin) do
-      %{low: low} when is_integer(low) and value <= low -> :stuck_low
-      %{high: high} when is_integer(high) and value >= high -> :stuck_high
-      _ -> nil
+      nil -> nil
+      limit -> limit_zone(limit, value)
     end
   end
 
-  defp rail(_state, _pin, _value), do: nil
+  defp zone(_limits, _pin, _value), do: nil
+
+  defp limit_zone(%{low_rail: low} = _limit, value) when is_integer(low) and value <= low,
+    do: :stuck_low
+
+  defp limit_zone(%{high_rail: high} = _limit, value) when is_integer(high) and value >= high,
+    do: :stuck_high
+
+  defp limit_zone(%{low_rail: low, lo: lo}, value)
+       when is_integer(low) and value < lo - @tolerance,
+       do: :beyond_low
+
+  defp limit_zone(%{high_rail: high, hi: hi}, value)
+       when is_integer(high) and value > hi + @tolerance,
+       do: :beyond_high
+
+  defp limit_zone(_limit, _value), do: nil
 end

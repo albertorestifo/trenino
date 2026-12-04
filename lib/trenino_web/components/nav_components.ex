@@ -106,18 +106,31 @@ defmodule TreninoWeb.NavComponents do
   attr :items, :list, default: []
 
   def input_fault_banner(assigns) do
-    assigns = assign(assigns, :first, List.first(assigns.items))
+    {recovered, disabled} = Enum.split_with(assigns.items, & &1.recovered)
+    # Review the first input still disabled, or else the first one ready to re-enable.
+    target = List.first(disabled) || List.first(recovered)
+
+    assigns =
+      assign(assigns,
+        first: List.first(assigns.items),
+        target: target,
+        disabled_count: length(disabled),
+        recovered_count: length(recovered)
+      )
 
     ~H"""
     <div
       :if={@items != []}
       id="input-fault-banner"
       class="bg-base-200 border-b border-base-300 text-base-content px-4 sm:px-8"
-      role="alert"
+      role="status"
     >
       <div class="max-w-2xl mx-auto py-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
         <div class="flex min-w-0 items-center gap-3">
-          <.icon name="hero-exclamation-triangle" class="w-5 h-5 flex-shrink-0 text-error" />
+          <.icon
+            name={if @disabled_count == 0, do: "hero-arrow-path", else: "hero-exclamation-triangle"}
+            class={"w-5 h-5 flex-shrink-0 " <> if(@disabled_count == 0, do: "text-warning", else: "text-error")}
+          />
           <p :if={length(@items) == 1} class="min-w-0 break-words text-sm">
             <span class="font-medium">{@first.name}</span>
             <span :if={@first.device_name}>on {@first.device_name}</span>
@@ -126,14 +139,23 @@ defmodule TreninoWeb.NavComponents do
               else: "is disabled for this session: wiring fault."}
           </p>
           <p :if={length(@items) > 1} class="min-w-0 break-words text-sm">
-            <span class="font-medium">{length(@items)} inputs are disabled</span>
-            for this session because of wiring faults.
+            <%= cond do %>
+              <% @disabled_count == 0 -> %>
+                <span class="font-medium">{@recovered_count} inputs</span>
+                look right again and can be re-enabled.
+              <% @recovered_count == 0 -> %>
+                <span class="font-medium">{@disabled_count} inputs are disabled</span>
+                for this session because of wiring faults.
+              <% true -> %>
+                <span class="font-medium">{length(@items)} inputs are disabled</span>
+                for this session because of wiring faults; {@recovered_count} can be re-enabled.
+            <% end %>
           </p>
         </div>
 
         <.link
-          :if={@first.config_id}
-          navigate={~p"/configurations/#{@first.config_id}" <> "#inputs"}
+          :if={@target.config_id}
+          navigate={~p"/configurations/#{@target.config_id}" <> "#inputs"}
           class="btn btn-sm btn-ghost"
         >
           Review

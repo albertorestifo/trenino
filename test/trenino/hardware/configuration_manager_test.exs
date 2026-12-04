@@ -879,8 +879,122 @@ defmodule Trenino.Hardware.ConfigurationManagerTest do
       ref = Process.monitor(holder)
       send(holder, :stop)
       assert_receive {:DOWN, ^ref, :process, _, _}
+      wait_until_released(port, 3)
+
       value(port, 3, 1023)
       refute_received {:input_value_updated, ^port, 3, 1023}
+
+      assert_receive {:input_faults_changed, ^port,
+                      %{3 => %InputFaults.Fault{reason: :stuck_high}}},
+                     1_000
+    end
+
+    test "two calibration sessions on one pin: checks resume after both end", %{port: port} do
+      calibrated_input(port, 3)
+      test_pid = self()
+
+      holders =
+        for _ <- 1..2 do
+          spawn(fn ->
+            ConfigurationManager.hold_fault_checks(port, 3)
+            send(test_pid, :held)
+
+            receive do
+              :stop -> :ok
+            end
+          end)
+        end
+
+      assert_receive :held
+      assert_receive :held
+      [first, second] = holders
+
+      ref = Process.monitor(first)
+      send(first, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      value(port, 3, 1023)
+      assert_receive {:input_value_updated, ^port, 3, 1023}
+
+      ref = Process.monitor(second)
+      send(second, :stop)
+      assert_receive {:DOWN, ^ref, :process, _, _}
+      wait_until_released(port, 3)
+      value(port, 3, 1023)
+      refute_receive {:input_value_updated, ^port, 3, 1023}
+    end
+
+    test "a fault puts consumers back where the lever was before the ramp", %{port: port} do
+      calibrated_input(port, 3)
+      value(port, 3, 500)
+      assert_receive {:input_value_updated, ^port, 3, 500}
+
+      # The device's filter ramps to the rail: the values inside the range pass, the
+      # ones past its end are held back.
+      value(port, 3, 800)
+      assert_receive {:input_value_updated, ^port, 3, 800}
+      value(port, 3, 980)
+      value(port, 3, 1023)
+
+      assert_receive {:input_value_updated, ^port, 3, 500}, 1_000
+      assert_receive {:input_faults_changed, ^port, %{3 => %InputFaults.Fault{}}}
+      refute_received {:input_value_updated, ^port, 3, 980}
+      refute_received {:input_value_updated, ^port, 3, 1023}
+      assert %{} == ConfigurationManager.get_input_values(port)
+    end
+
+    test "a lever that goes past its calibrated end but not to the rail is released",
+         %{port: port} do
+      calibrated_input(port, 3)
+      value(port, 3, 950)
+      refute_receive {:input_value_updated, ^port, 3, 950}, 100
+      assert_receive {:input_value_updated, ^port, 3, 950}, 1_000
+      refute_received {:input_faults_changed, ^port, _}
+      value(port, 3, 960)
+      assert_receive {:input_value_updated, ^port, 3, 960}
+    end
+
+    test "raw samples of a disabled input are dropped", %{port: port} do
+      ConfigurationManager.subscribe_raw_samples(port)
+      report(port, 5, :open)
+      send(ConfigurationManager, {:serial_message, port, %RawSample{pin: 5, value: 300}})
+      send(ConfigurationManager, {:serial_message, port, %RawSample{pin: 6, value: 300}})
+      :sys.get_state(ConfigurationManager)
+      assert_receive {:raw_sample, ^port, 6, 300}
+      refute_received {:raw_sample, ^port, 5, _}
+    end
+
+    test "a rail fault can be re-enabled at once", %{port: port} do
+      calibrated_input(port, 3)
+      value(port, 3, 1023)
+      assert_receive {:input_faults_changed, ^port, %{3 => _}}, 1_000
+      assert :ok = ConfigurationManager.reenable_input(port, 3)
+      value(port, 3, 1023)
+      assert_receive {:input_value_updated, ^port, 3, 1023}
+    end
+
+    defp calibrated_input(port, pin) do
+      {:ok, device} = Hardware.create_device(%{name: "Rail device"})
+      {:ok, input} = Hardware.create_input(device.id, %{pin: pin, input_type: :analog})
+
+      {:ok, _} =
+        Hardware.save_calibration(input.id, %{
+          min_value: 100,
+          max_value: 900,
+          max_hardware_value: 1023
+        })
+
+      connect(port, device.config_id)
+    end
+
+    # The manager's own DOWN for the holder can arrive after ours.
+    defp wait_until_released(port, pin, tries \\ 50) do
+      held? = Map.has_key?(:sys.get_state(ConfigurationManager).held, {port, pin})
+
+      cond do
+        not held? -> :ok
+        tries == 0 -> flunk("hold on #{port}/#{pin} was not released")
+        true -> wait_until_released(port, pin, tries - 1)
+      end
     end
   end
 

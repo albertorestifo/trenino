@@ -154,12 +154,13 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
 
   attr :item, InputFaultView.Item, required: true
 
-  # One disabled input: what is wrong, what to check, and Re-enable once it looks right.
+  # One disabled input: what is wrong, what to check, and Re-enable once it looks right
+  # (at once for a fault read from the values, which a partial calibration can cause).
   defp input_fault_notice(assigns) do
     ~H"""
     <div
       id={"input-fault-#{@item.pin}"}
-      role="alert"
+      role="status"
       class={[
         "alert alert-soft text-sm items-start",
         if(@item.recovered, do: "alert-warning", else: "alert-error")
@@ -178,11 +179,11 @@ defmodule TreninoWeb.ConfigurationEditLive.Sections do
         <p class="text-muted">{InputFaultView.status(@item)}</p>
       </div>
       <button
-        :if={@item.recovered}
+        :if={InputFaultView.reenablable?(@item)}
         type="button"
         phx-click="reenable_input"
         phx-value-pin={@item.pin}
-        class="btn btn-sm btn-primary shrink-0"
+        class={["btn btn-sm shrink-0", if(@item.recovered, do: "btn-primary", else: "btn-outline")]}
         aria-label={"Re-enable #{@item.name}"}
       >
         Re-enable

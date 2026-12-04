@@ -143,9 +143,18 @@ defmodule TreninoWeb.InputFaultView do
   def status(%Item{recovered: true}),
     do: "The signal looks right again. Re-enable the input to use it."
 
+  def status(%Item{reason: reason}) when reason in [:stuck_high, :stuck_low],
+    do:
+      "Its values are ignored for now. If the wiring is fine and the lever really reaches this far, recalibrate it, or re-enable it to use it as it is."
+
   def status(%Item{}),
     do:
       "Its values are ignored until you reconnect the controller. Once the signal looks right again you can re-enable it here."
+
+  @doc "The user can re-enable it now: it looks right again, or the fault was read from its values."
+  @spec reenablable?(Item.t()) :: boolean()
+  def reenablable?(%Item{recovered: true}), do: true
+  def reenablable?(%Item{reason: reason}), do: reason in [:stuck_high, :stuck_low]
 
   @doc "The label of its badge."
   @spec badge(Item.t()) :: String.t()

@@ -7,6 +7,7 @@ defmodule TreninoWeb.InputFaultTest do
   alias Trenino.Hardware.ConfigurationManager
   alias Trenino.Serial.Connection.DeviceConnection
   alias Trenino.Serial.Protocol.InputFault
+  alias Trenino.Serial.Protocol.InputValue
 
   setup :set_mimic_global
 
@@ -93,6 +94,32 @@ defmodule TreninoWeb.InputFaultTest do
     refute has_element?(view, "#input-fault-banner")
     refute has_element?(view, "#input-disabled-#{input.id}")
     assert %{} == ConfigurationManager.input_faults(@port)
+  end
+
+  test "a lever stuck at the rail can be re-enabled at once, with a recalibrate hint", %{
+    conn: conn,
+    device: device,
+    input: input
+  } do
+    {:ok, _} =
+      Hardware.save_calibration(input.id, %{
+        min_value: 100,
+        max_value: 900,
+        max_hardware_value: 1023
+      })
+
+    view = open_page(conn, device)
+    send(ConfigurationManager, {:devices_updated, [connected(device.config_id)]})
+    ConfigurationManager.subscribe_input_faults()
+    send(ConfigurationManager, {:serial_message, @port, %InputValue{pin: 3, value: 1023}})
+    assert_receive {:input_faults_changed, @port, %{3 => _}}, 1_000
+    render(view)
+
+    assert has_element?(view, "#input-fault-3", "GND")
+    assert has_element?(view, "#input-fault-3", "recalibrate it")
+    view |> element("#input-fault-3 button", "Re-enable") |> render_click()
+    render(view)
+    refute has_element?(view, "#input-fault-3")
   end
 
   test "the banner shows on other pages too", %{conn: conn, device: device} do
