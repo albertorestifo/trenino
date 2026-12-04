@@ -14,7 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   longer drives a lever on its own. A banner on every page names the input and its
   controller and links to it; on the configuration page the input says what is wrong,
   what to check (signal, GND or 5V wire, or the angle sensor's cable) and has a
-  **Re-enable** button once the signal looks right again.
+  **Re-enable** button (for a disconnected signal wire or sensor, once the signal looks
+  right again).
   - A calibrated lever whose GND or 5V wire comes off reads the end of the range, past
     where it was calibrated. Trenino holds those values back, and if they stay there it
     disables the input and puts the lever back where it was. A lever that really goes a
