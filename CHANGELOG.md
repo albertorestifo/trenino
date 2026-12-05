@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - SimRail with the TreninoBridge mod no longer fails to start after a SimRail update.
   TreninoInteropGuard locked a file that MelonLoader has to replace after each game
   update, so MelonLoader stopped and the game closed on start.
+- Auto-detecting a control while Train Sim World is not connected now shows
+  "Train Sim World is not connected" instead of reloading the train page.
 
 ## [0.9.5] - 2026-12-04
 

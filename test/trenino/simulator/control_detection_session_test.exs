@@ -116,6 +116,10 @@ defmodule Trenino.Simulator.ControlDetectionSessionTest do
 
       assert_receive {:detection_error, _reason}, 1000
     end
+
+    test "returns {:error, :no_client} when the simulator is not connected" do
+      assert {:error, :no_client} = ControlDetectionSession.start(nil, self())
+    end
   end
 
   describe "change detection" do

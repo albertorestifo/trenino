@@ -70,8 +70,12 @@ defmodule Trenino.Simulator.ControlDetectionSession do
   3. Poll for changes every 150ms
   4. Send {:control_detected, changes} to callback_pid when changes detected
   5. Auto-terminate after 30 seconds if no detection
+
+  Returns `{:error, :no_client}` when Train Sim World is not connected (`client` is nil).
   """
-  @spec start(Client.t(), pid()) :: {:ok, pid()} | {:error, term()}
+  @spec start(Client.t() | nil, pid()) :: {:ok, pid()} | {:error, term()}
+  def start(nil, callback_pid) when is_pid(callback_pid), do: {:error, :no_client}
+
   def start(%Client{} = client, callback_pid) when is_pid(callback_pid) do
     GenServer.start(__MODULE__, {client, callback_pid})
   end

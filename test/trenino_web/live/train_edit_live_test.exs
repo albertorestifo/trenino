@@ -136,6 +136,25 @@ defmodule TreninoWeb.TrainEditLiveTest do
     end
   end
 
+  describe "auto-detect without a simulator connection" do
+    test "does not crash when detection starts with no simulator client", %{conn: conn} do
+      {:ok, train} =
+        TrainContext.create_train(%{
+          name: "Test Train",
+          identifiers: [
+            %{identifier: "Test_Train_#{System.unique_integer([:positive])}"}
+          ]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/trains/#{train.id}")
+
+      send(view.pid, {:start_detection_session, "auto-detect", nil})
+
+      assert render(view) =~ "Test Train"
+      assert Process.alive?(view.pid)
+    end
+  end
+
   describe "section nav and groups" do
     setup do
       {:ok, device} = Hardware.create_device(%{name: "Panel"})
