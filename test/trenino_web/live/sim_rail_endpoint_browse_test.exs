@@ -63,4 +63,20 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
 
     assert render(view) =~ "Select output"
   end
+
+  test "the button wizard hides auto-detect, which only works with Train Sim World", %{
+    conn: conn,
+    train: train
+  } do
+    {:ok, element} = TrainContext.create_element(train.id, %{name: "Horn", type: :button})
+
+    {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+    # Let the nav hook load the (stubbed) SimRail connection first.
+    render(view)
+    view |> element("#configure-element-#{element.id}") |> render_click()
+    view |> element("button[phx-click='choose_simulator_binding']") |> render_click()
+
+    assert has_element?(view, "button[phx-value-node='Physics_Output_EU07']")
+    refute render(view) =~ "Auto-Detect Control"
+  end
 end

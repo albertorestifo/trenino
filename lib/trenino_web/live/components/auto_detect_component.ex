@@ -362,6 +362,9 @@ defmodule TreninoWeb.AutoDetectComponent do
   defp format_error(:no_client),
     do: "Train Sim World is not connected. Start the game, then try again."
 
+  defp format_error(:unsupported_simulator),
+    do: "Auto-detect only works with Train Sim World. Browse the controls below instead."
+
   defp format_error({:list_failed, reason}) do
     Logger.error("Auto-detect could not list simulator controls: #{inspect(reason)}")
 
