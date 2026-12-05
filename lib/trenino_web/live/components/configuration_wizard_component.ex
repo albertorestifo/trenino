@@ -31,6 +31,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
 
   require Logger
 
+  alias Trenino.Simulator.ControlDetectionSession
   alias Trenino.Train
   alias Trenino.Train.Element
 
@@ -723,7 +724,10 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
           </div>
 
           <div :if={@wizard_step == :browsing && !@show_auto_detect} class="flex-1 flex flex-col">
-            <div class="p-4 border-b border-base-300 bg-base-100">
+            <div
+              :if={ControlDetectionSession.supported?(@client)}
+              class="p-4 border-b border-base-300 bg-base-100"
+            >
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2">
                   <.icon name="hero-sparkles" class="w-5 h-5 text-base-content" />
@@ -753,7 +757,10 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
           </div>
 
           <.live_component
-            :if={@wizard_step == :browsing && @show_auto_detect}
+            :if={
+              @wizard_step == :browsing && @show_auto_detect &&
+                ControlDetectionSession.supported?(@client)
+            }
             module={TreninoWeb.AutoDetectComponent}
             id="wizard-auto-detect"
             client={@client}

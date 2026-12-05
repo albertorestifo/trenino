@@ -4,6 +4,7 @@ defmodule TreninoWeb.TrainEditLiveTest do
   import Phoenix.LiveViewTest
 
   alias Trenino.Hardware
+  alias Trenino.Simulator.Backend.SimRail
   alias Trenino.Train, as: TrainContext
   alias Trenino.Train.Detection
   alias Trenino.Train.LeverSetup
@@ -136,7 +137,27 @@ defmodule TreninoWeb.TrainEditLiveTest do
     end
   end
 
-  describe "auto-detect without a simulator connection" do
+  describe "auto-detect without a Train Sim World connection" do
+    test "does not crash when detection starts with a SimRail handle", %{conn: conn} do
+      {:ok, train} =
+        TrainContext.create_train(%{
+          name: "Test Train",
+          identifiers: [
+            %{identifier: "Test_Train_#{System.unique_integer([:positive])}"}
+          ]
+        })
+
+      {:ok, view, _html} = live(conn, ~p"/trains/#{train.id}")
+
+      {:ok, handle} =
+        SimRail.connect(%{url: "http://127.0.0.1:31275", api_key: nil})
+
+      send(view.pid, {:start_detection_session, "wizard-auto-detect", handle})
+
+      assert render(view) =~ "Test Train"
+      assert Process.alive?(view.pid)
+    end
+
     test "does not crash when detection starts with no simulator client", %{conn: conn} do
       {:ok, train} =
         TrainContext.create_train(%{

@@ -23,6 +23,7 @@ defmodule Trenino.Simulator.ControlDetectionSession do
   use GenServer
   require Logger
 
+  alias Trenino.Simulator.Backend
   alias Trenino.Simulator.Client
 
   @poll_interval_ms 150
@@ -71,14 +72,22 @@ defmodule Trenino.Simulator.ControlDetectionSession do
   4. Send {:control_detected, changes} to callback_pid when changes detected
   5. Auto-terminate after 30 seconds if no detection
 
-  Returns `{:error, :no_client}` when Train Sim World is not connected (`client` is nil).
+  Detection only works with Train Sim World. Returns `{:error, :no_client}`
+  when no simulator is connected and `{:error, :unsupported_simulator}` for
+  another simulator's handle (SimRail).
   """
-  @spec start(Client.t() | nil, pid()) :: {:ok, pid()} | {:error, term()}
-  def start(nil, callback_pid) when is_pid(callback_pid), do: {:error, :no_client}
-
+  @spec start(Backend.handle() | nil, pid()) :: {:ok, pid()} | {:error, term()}
   def start(%Client{} = client, callback_pid) when is_pid(callback_pid) do
     GenServer.start(__MODULE__, {client, callback_pid})
   end
+
+  def start(nil, callback_pid) when is_pid(callback_pid), do: {:error, :no_client}
+  def start(_handle, callback_pid) when is_pid(callback_pid), do: {:error, :unsupported_simulator}
+
+  @doc "Whether auto-detect can run against this simulator handle (Train Sim World only)."
+  @spec supported?(Backend.handle() | nil) :: boolean()
+  def supported?(%Client{}), do: true
+  def supported?(_handle), do: false
 
   @doc """
   Stop the detection session and cleanup subscription.

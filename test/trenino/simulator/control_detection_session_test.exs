@@ -1,6 +1,7 @@
 defmodule Trenino.Simulator.ControlDetectionSessionTest do
   use Trenino.SerialSafetyCase, async: false
 
+  alias Trenino.Simulator.Backend.SimRail
   alias Trenino.Simulator.Client
   alias Trenino.Simulator.ControlDetectionSession
 
@@ -119,6 +120,15 @@ defmodule Trenino.Simulator.ControlDetectionSessionTest do
 
     test "returns {:error, :no_client} when the simulator is not connected" do
       assert {:error, :no_client} = ControlDetectionSession.start(nil, self())
+    end
+
+    test "returns {:error, :unsupported_simulator} for a SimRail handle" do
+      {:ok, handle} =
+        SimRail.connect(%{url: "http://127.0.0.1:31275", api_key: nil})
+
+      assert {:error, :unsupported_simulator} = ControlDetectionSession.start(handle, self())
+      refute ControlDetectionSession.supported?(handle)
+      assert ControlDetectionSession.supported?(build_mock_client())
     end
   end
 
