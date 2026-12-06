@@ -8,7 +8,8 @@ defmodule Trenino.SentryFilter do
   """
 
   alias Sentry.Event
-  alias Sentry.Interfaces.Message
+  alias Sentry.Interfaces.Exception, as: ExceptionInterface
+  alias Sentry.Interfaces.{Message, Stacktrace}
 
   # Sentry runs before_send on the full event, so `original_exception` holds the
   # raised struct. Socket errors that mean the client (the desktop webview or a browser tab)
@@ -18,6 +19,15 @@ defmodule Trenino.SentryFilter do
   # A ThousandIsland connection process stops with the raw reason of a
   # `{:tcp_error, socket, reason}` message. Only an abortive close by the peer.
   @connection_abort_reasons [":econnaborted", ":econnreset"]
+
+  # How Windows reports a write to a pipe whose read end was closed
+  # (ERROR_NO_DATA), as the atom `:"The pipe is being closed.\r\n"` appears in
+  # each event: inspected in a logger_std_h crash reason, in the message of the
+  # `ArgumentError` its badarg normalizes to, and in user_drv's `Writer crashed (~p)`.
+  @closed_pipe_device_cause ~S|error_info: %{cause: {:device, :"The pipe is being closed.\r\n"}|
+  @closed_pipe_badarg_message "errors were found at the given arguments: unknown error: " <>
+                                ~S|'The pipe is being closed.\r\n'|
+  @closed_pipe_writer_crash ~S|Writer crashed ('The pipe is being closed.\r\n')|
 
   @doc """
   Returns `true` when the event is known noise.
@@ -37,10 +47,20 @@ defmodule Trenino.SentryFilter do
       when Bandit cannot write a response because the client already closed
       the socket. Bandit itself stays silent about these; only
       `Sentry.PlugCapture` reports them.
+    * OTP's own stdout writers failing on Windows with the closed pipe error
+      `:"The pipe is being closed.\\r\\n"` (ERROR_NO_DATA). The Tauri desktop
+      wrapper exits shortly after asking the backend to shut down, closing the
+      piped stdout while the BEAM is still stopping. One incident yields three
+      events, each matched on its OTP module and that exact device error: the
+      `:logger_std_h` handler GenServer stopping with `:write_failed` (culprit
+      `:logger_std_h.*`), the `ArgumentError` from the badarg in its file
+      control process (a `:logger_std_h` stack frame), and `user_drv` logging
+      `Writer crashed (...)` (logger metadata file `user_drv.erl`).
   """
   @spec drop?(term()) :: boolean()
   def drop?(%Event{} = event) do
-    uart_port_timeout?(event) or connection_aborted?(event) or client_closed_transport?(event)
+    uart_port_timeout?(event) or connection_aborted?(event) or
+      client_closed_transport?(event) or stdout_pipe_closed?(event)
   end
 
   def drop?(_event), do: false
@@ -63,6 +83,56 @@ defmodule Trenino.SentryFilter do
     do: error in @client_closure_errors
 
   defp client_closed_transport?(_event), do: false
+
+  defp stdout_pipe_closed?(event) do
+    logger_std_h_write_failed?(event) or logger_std_h_badarg?(event) or
+      user_drv_writer_crashed?(event)
+  end
+
+  defp logger_std_h_write_failed?(%Event{culprit: ":logger_std_h." <> _, extra: extra})
+       when is_map(extra) do
+    case crash_reason(extra) do
+      "{:error, {:write_failed, " <> _ = reason ->
+        String.contains?(reason, @closed_pipe_device_cause)
+
+      _other ->
+        false
+    end
+  end
+
+  defp logger_std_h_write_failed?(_event), do: false
+
+  defp logger_std_h_badarg?(%Event{
+         original_exception: %ArgumentError{message: @closed_pipe_badarg_message},
+         exception: exceptions
+       })
+       when is_list(exceptions) do
+    Enum.any?(exceptions, &logger_std_h_frame?/1)
+  end
+
+  defp logger_std_h_badarg?(_event), do: false
+
+  defp logger_std_h_frame?(%ExceptionInterface{stacktrace: %Stacktrace{frames: frames}})
+       when is_list(frames),
+       do: Enum.any?(frames, &(&1.module == :logger_std_h))
+
+  defp logger_std_h_frame?(_exception), do: false
+
+  defp user_drv_writer_crashed?(%Event{extra: extra} = event) when is_map(extra) do
+    message_text(event.message) == @closed_pipe_writer_crash and
+      logger_metadata_file(extra) == "user_drv.erl"
+  end
+
+  defp user_drv_writer_crashed?(_event), do: false
+
+  defp logger_metadata_file(extra) do
+    with %{} = metadata <- Map.get(extra, :logger_metadata) || Map.get(extra, "logger_metadata"),
+         file when is_binary(file) <- Map.get(metadata, :file) || Map.get(metadata, "file") do
+      Path.basename(file)
+    else
+      _other -> nil
+    end
+  end
 
   defp crash_reason(extra), do: Map.get(extra, :crash_reason) || Map.get(extra, "crash_reason")
 
