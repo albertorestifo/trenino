@@ -16,6 +16,25 @@ const BACKEND_PORT: u16 = 4000;
 const MAX_RETRIES: u32 = 120; // 2 minutes max wait
 const RETRY_DELAY_MS: u64 = 500;
 
+/// How long app exit waits for the backend to stop after asking it to shut down.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Polls `done` every `interval` until it returns true or `timeout` passes.
+/// Returns whether `done` returned true.
+fn wait_until(timeout: Duration, interval: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
 /// State to hold the backend sidecar process handle for cleanup on exit
 struct BackendProcess(Mutex<Option<CommandChild>>);
 struct BackendExited(AtomicBool);
@@ -288,10 +307,19 @@ pub fn run() {
                     }
                 }
 
-                // If graceful shutdown succeeded, give it time to complete
-                // Otherwise, fall back to killing the process directly
-                if shutdown_succeeded {
-                    std::thread::sleep(Duration::from_millis(500));
+                // Wait for the backend to stop before exiting: exiting closes the
+                // backend's stdout/stderr pipes, and a BEAM that is still stopping
+                // then fails writing its log output. If it does not stop in time,
+                // or shutdown could not be requested, kill it.
+                let backend_exited = shutdown_succeeded
+                    && wait_until(SHUTDOWN_TIMEOUT, SHUTDOWN_POLL_INTERVAL, || {
+                        app_handle
+                            .try_state::<BackendExited>()
+                            .is_some_and(|exited| exited.0.load(Ordering::SeqCst))
+                    });
+
+                if backend_exited {
+                    println!("Backend exited");
                 } else if let Some(backend_state) = app_handle.try_state::<BackendProcess>() {
                     if let Ok(mut guard) = backend_state.0.lock() {
                         if let Some(child) = guard.take() {
@@ -310,6 +338,27 @@ mod tests {
 
     fn external(url: &str) -> bool {
         is_external_url(&url.parse().unwrap())
+    }
+
+    #[test]
+    fn wait_until_returns_once_the_condition_holds() {
+        let mut polls = 0;
+        let done = wait_until(Duration::from_secs(5), Duration::from_millis(1), || {
+            polls += 1;
+            polls == 3
+        });
+        assert!(done);
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn wait_until_gives_up_after_the_timeout() {
+        let started = std::time::Instant::now();
+        let done = wait_until(Duration::from_millis(20), Duration::from_millis(5), || {
+            false
+        });
+        assert!(!done);
+        assert!(started.elapsed() >= Duration::from_millis(20));
     }
 
     #[test]
