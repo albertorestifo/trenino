@@ -24,8 +24,78 @@ defmodule Trenino.SentryFilterTest do
   Last message: {:tcp_error, #Port<0.3083>, :econnaborted}
   """
 
+  # The Windows desktop wrapper closes the backend's piped stdout while the BEAM
+  # is still stopping, so OTP's own stdout writers fail with this device error
+  # (ERROR_NO_DATA). One incident, three Sentry issues: TRENINO-J, -K and -M.
+  @closed_pipe :"The pipe is being closed.\r\n"
+
+  # Stacktrace of the `badarg` raised in the logger_std_h file control process.
+  @closed_pipe_badarg_stacktrace [
+    {:io, :put_chars,
+     [:standard_error, ~c"Failed to write log message to stdout, trying stderr\n"],
+     [
+       file: ~c"io.erl",
+       line: 205,
+       error_info: %{cause: {:device, @closed_pipe}, module: :erl_stdlib_errors}
+     ]},
+    {:logger_std_h, :write_to_dev, 2, [file: ~c"logger_std_h.erl", line: 684]},
+    {:logger_std_h, :file_ctrl_loop, 1, [file: ~c"logger_std_h.erl", line: 605]}
+  ]
+
+  # Stacktrace of the logger_std_h handler GenServer when it stops.
+  @logger_std_h_stacktrace [
+    {:logger_std_h, :handle_info, 3, [file: ~c"logger_std_h.erl", line: 443]},
+    {:logger_h_common, :handle_info, 2, [file: ~c"logger_h_common.erl", line: 314]},
+    {:gen_server, :try_handle_info, 3, [file: ~c"gen_server.erl", line: 2434]}
+  ]
+
   defp event(attrs) do
     struct!(%Event{event_id: "0", timestamp: "0"}, attrs)
+  end
+
+  # Built with `Sentry.Event.create_event/1` and the options
+  # `Sentry.LoggerHandler` passes, so the events have the shape before_send sees.
+
+  # TRENINO-J: the logger_std_h handler GenServer stops because its file
+  # control process failed writing to stdout and then stderr.
+  defp logger_std_h_write_failed_event(device_error \\ @closed_pipe) do
+    reason =
+      {:error,
+       {:write_failed, %{type: :standard_io},
+        {:badarg, closed_pipe_badarg_stacktrace(device_error)}}}
+
+    Event.create_event(
+      message: "GenServer #PID<0.99.0> terminating\n** (stop) #{Exception.format_exit(reason)}",
+      stacktrace: @logger_std_h_stacktrace,
+      extra: %{
+        crash_reason: inspect(reason),
+        logger_metadata: %{file: "gen_server.erl", line: 2785}
+      }
+    )
+  end
+
+  # TRENINO-K: the crash of the logger_std_h file control process itself.
+  defp logger_std_h_badarg_event(stacktrace) do
+    Event.create_event(
+      exception: Exception.normalize(:error, :badarg, stacktrace),
+      stacktrace: stacktrace,
+      handled: false,
+      extra: %{logger_metadata: %{}}
+    )
+  end
+
+  # TRENINO-M: user_drv logging `Writer crashed (~p)` for its stdout writer.
+  defp writer_crashed_event(reason, logger_metadata \\ %{file: "user_drv.erl", line: 609}) do
+    Event.create_event(
+      message: IO.chardata_to_string(:io_lib.format(~c"Writer crashed (~p)", [reason])),
+      extra: %{logger_metadata: logger_metadata}
+    )
+  end
+
+  defp closed_pipe_badarg_stacktrace(device_error) do
+    List.update_at(@closed_pipe_badarg_stacktrace, 0, fn {m, f, a, location} ->
+      {m, f, a, put_in(location, [:error_info, :cause], {:device, device_error})}
+    end)
   end
 
   describe "drop?/1" do
@@ -152,6 +222,95 @@ defmodule Trenino.SentryFilterTest do
 
     test "keeps other exceptions" do
       refute SentryFilter.drop?(Event.transform_exception(%RuntimeError{message: "closed"}, []))
+    end
+
+    test "drops the logger_std_h crash from writing to a closed stdout pipe" do
+      event = logger_std_h_write_failed_event()
+
+      # The shape reported as TRENINO-J.
+      assert event.culprit == ":logger_std_h.handle_info/3"
+      assert event.extra.crash_reason =~ ~S|{:device, :"The pipe is being closed.\r\n"}|
+
+      assert SentryFilter.drop?(event)
+    end
+
+    test "keeps a logger_std_h write failure for another device error" do
+      refute SentryFilter.drop?(logger_std_h_write_failed_event(:epipe))
+      refute SentryFilter.drop?(logger_std_h_write_failed_event(:"The handle is invalid.\r\n"))
+    end
+
+    test "keeps a logger_std_h crash for another reason" do
+      event = logger_std_h_write_failed_event()
+
+      refute SentryFilter.drop?(%{event | extra: %{event.extra | crash_reason: ":badarg"}})
+    end
+
+    test "keeps a closed pipe write failure that is not from logger_std_h" do
+      event = logger_std_h_write_failed_event()
+
+      refute SentryFilter.drop?(%{event | culprit: "Trenino.Logging.handle_info/2"})
+    end
+
+    test "drops the logger_std_h badarg from writing to a closed stdout pipe" do
+      event = logger_std_h_badarg_event(@closed_pipe_badarg_stacktrace)
+
+      # The shape reported as TRENINO-K.
+      assert [%{type: "ArgumentError", value: value}] = event.exception
+
+      assert value ==
+               "errors were found at the given arguments: unknown error: " <>
+                 ~S|'The pipe is being closed.\r\n'|
+
+      assert event.culprit == ":io.put_chars/2"
+
+      assert SentryFilter.drop?(event)
+    end
+
+    test "keeps a logger_std_h badarg for another device error" do
+      event =
+        logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(:"The handle is invalid.\r\n"))
+
+      refute SentryFilter.drop?(event)
+    end
+
+    test "keeps a closed pipe badarg raised outside logger_std_h" do
+      stacktrace =
+        List.replace_at(
+          @closed_pipe_badarg_stacktrace,
+          1,
+          {Trenino.Serial.Connection, :write, 2,
+           [file: ~c"lib/trenino/serial/connection.ex", line: 1]}
+        )
+        |> List.delete_at(2)
+
+      refute SentryFilter.drop?(logger_std_h_badarg_event(stacktrace))
+    end
+
+    test "keeps a closed pipe error raised by Trenino" do
+      exception = %RuntimeError{message: "The pipe is being closed.\r\n"}
+
+      refute SentryFilter.drop?(Event.transform_exception(exception, []))
+    end
+
+    test "drops the user_drv writer crash on a closed stdout pipe" do
+      event = writer_crashed_event(@closed_pipe)
+
+      # The shape reported as TRENINO-M.
+      assert event.message.formatted == ~S|Writer crashed ('The pipe is being closed.\r\n')|
+
+      assert SentryFilter.drop?(event)
+    end
+
+    test "keeps a user_drv writer crash for another reason" do
+      refute SentryFilter.drop?(writer_crashed_event(:badarg))
+      refute SentryFilter.drop?(writer_crashed_event(:"The handle is invalid.\r\n"))
+    end
+
+    test "keeps a closed pipe writer crash that is not from user_drv" do
+      metadata = %{file: "lib/trenino/serial/writer.ex", line: 12}
+
+      refute SentryFilter.drop?(writer_crashed_event(@closed_pipe, metadata))
+      refute SentryFilter.drop?(writer_crashed_event(@closed_pipe, %{}))
     end
 
     test "keeps events that are not Sentry events" do

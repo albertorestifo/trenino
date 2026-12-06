@@ -15,6 +15,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "Auto-Detect Control" while setting up a button. Auto-detect only works with
   Train Sim World, so the button is now hidden for SimRail; browse the controls
   instead.
+- Quitting Trenino now waits for its background service to finish stopping, and stops
+  it if it does not within a few seconds, so it no longer keeps running and holding
+  your controllers' ports after the window closes.
 
 ## [0.9.5] - 2026-12-04
 
