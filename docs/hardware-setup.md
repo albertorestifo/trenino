@@ -7,10 +7,18 @@ This guide covers connecting and configuring physical hardware devices with tren
 The easiest way to install firmware is directly from the Trenino app — no separate tools needed:
 
 1. Plug in your Arduino via USB
-2. In Trenino, go to **Firmware** in the sidebar
-3. Select your board type and click **Flash Firmware**
+2. In Trenino, open **Install firmware** from the devices menu in the header, or from
+   **Settings** → **Controller Firmware**
+3. Click **Upload to Device** on a release, pick the serial port and click **Start Upload**
 
-The app downloads the latest firmware release and flashes it in one step.
+The app downloads the firmware release and flashes it in one step. Trenino fills in the
+board when it can tell it: controllers with firmware 3.6.0 report their board, and the USB
+id tells a Leonardo, Micro, SparkFun Pro Micro, Uno or Mega apart. Otherwise it asks for
+the device type.
+
+To update controllers that already run Trenino firmware, use **Your Devices** on the
+firmware page: each connected controller is listed with its board and version and updates
+in one click, and **Update all** updates every outdated controller whose board is known.
 
 If you prefer to flash manually, see the [trenino_firmware repository](https://github.com/albertorestifo/trenino_firmware).
 
@@ -81,13 +89,22 @@ then. Older firmware does not filter.
 
 ### Automatic Discovery
 
-trenino checks for new devices every 2 seconds, so a board connects a few seconds after it is plugged in. Connected devices appear in the sidebar navigation.
+trenino checks for new devices every 2 seconds, so a board connects a few seconds after it is plugged in. Connected devices appear in the devices menu in the header.
 
-If a port fails to connect, trenino tries it again after 5 seconds, then waits longer after each further failure, up to once a minute. This keeps it from repeatedly resetting a board that does not run Trenino firmware.
+If a port fails to connect, how soon trenino tries it again depends on why it failed:
+
+- The port could not be opened (unplugged or still settling) or a connected board was
+  lost: after 1, 2, 5 and 10 seconds, then every 30 seconds.
+- The port opened but the board did not answer the handshake: after 5 seconds, then
+  waiting longer after each further failure, up to once a minute. Opening a port resets
+  most Arduino boards, so this keeps trenino from repeatedly resetting a board that does
+  not run Trenino firmware.
+
+A failed port that is unplugged is forgotten, so plugging it in again starts fresh.
 
 ### Manual Scan
 
-Click the **Scan Devices** button to immediately discover connected devices.
+Click **Scan** in the devices menu to immediately discover connected devices.
 
 ### Device Status
 
@@ -268,6 +285,23 @@ you to apply the configuration as usual.
 3. Check device is not claimed by another application
 4. Try a different USB port
 
+### Input Disabled: Wiring Fault
+
+Trenino disables an input for the session when its wiring looks faulty, so a loose wire
+does not drive a lever on its own. A banner on every page names the input and its
+controller and links to it.
+
+- A calibrated lever whose GND or 5V wire comes off reads past the end of its calibrated
+  range. Trenino holds those values back, and if they stay there it disables the input and
+  puts the lever back where it was. This works with every firmware, for levers whose
+  calibration stops short of the ends of the range.
+- With controller firmware 3.6.0, the controller also reports an analog input whose signal
+  wire is off, and an angle sensor that stops answering.
+
+On the configuration page the input says what is wrong and what to check (signal, GND or
+5V wire, or the angle sensor's cable). For a disconnected signal wire or sensor, click
+**Re-enable** once the signal looks right again.
+
 ### Erratic Input Values
 
 1. Update the controller firmware to 3.5.0 or newer and re-run calibration: the noise
@@ -313,6 +347,37 @@ Messages are framed using COBS encoding over UART.
 | 0x0D | WriteSegments | App → Device | Write segment bytes to an I2C display |
 | 0x0E | SetModuleBrightness | App → Device | Set I2C display brightness (0–15) |
 | 0x0F | ModuleError | Device → App | I2C module error report |
+| 0x12 | SetGaugePosition | App → Device | Move an X27 gauge (firmware 3.3.0) |
+| 0x13 | ZeroGauge | App → Device | Re-zero an X27 gauge (firmware 3.3.0) |
+| 0x14 | SetRawStream | App → Device | Turn an analog input's raw sample stream on or off (firmware 3.5.0) |
+| 0x15 | RawSample | Device → App | One unfiltered 4 ms tick value while the raw stream is on |
+| 0x16 | InputFault | Device → App | An input went faulty or works again (firmware 3.6.0) |
+
+### Identity (0x00 / 0x01)
+
+The request is `[0x00][request_id u32]`, optionally followed by a flags byte. Flag bit 0
+asks the firmware to append its board id to the response; firmware that does not know the
+flag ignores it. The response is 12 bytes, or 13 when the board is reported:
+
+```
+Byte 0: Message type (0x01)
+Bytes 1-4: request_id (uint32, little-endian)
+Bytes 5-7: Firmware version (major, minor, patch)
+Bytes 8-11: config_id (uint32, little-endian)
+Byte 12: Board id (optional; 0 = unknown)
+```
+
+### Input Fault Message (0x16)
+
+```
+Byte 0: Message type (0x16)
+Byte 1: Pin number (as reported in InputValue)
+Byte 2: Code (0 = works again, 1 = open signal wire, 2 = I2C sensor not responding)
+```
+
+While an input is faulty the device sends no InputValue or RawSample for it. It sends an
+InputFault when the state changes, and again for every faulty input after each
+IdentityRequest.
 
 ### Input Value Message (0x05)
 

@@ -37,10 +37,10 @@ On Windows, Trenino detects the API key automatically from `Documents\My Games\T
 Your Arduino needs the Trenino firmware before Trenino can talk to it. The easiest way is to flash it directly from the app — no separate tools required:
 
 1. Plug in your Arduino via USB
-2. In Trenino, go to **Firmware** in the sidebar
-3. Select your board type and click **Flash Firmware**
+2. In Trenino, open **Install firmware** from the devices menu in the header, or from **Settings** → **Controller Firmware**
+3. Click **Upload to Device** on the latest release, pick the serial port and click **Start Upload**. Trenino fills in the board type when it can tell it; otherwise choose it
 
-The app downloads the latest firmware release and flashes it in one step using the bundled avrdude.
+The app downloads the firmware release and flashes it in one step using the bundled avrdude. To update controllers later, use **Your Devices** (or **Update all**) on the same page.
 
 > If you prefer to flash manually, see the [Trenino Firmware repository](https://github.com/albertorestifo/trenino_firmware).
 
@@ -74,7 +74,7 @@ Once Trenino is running and your hardware is connected:
 ### Step 3: Connect and Calibrate Hardware
 
 1. Plug in your hardware device via USB
-2. Click **Scan Devices** or wait for auto-discovery
+2. Click **Scan** in the devices menu or wait for auto-discovery
 3. Click **Apply to Device** on your configuration
 4. For each analog input, click **Calibrate**:
    - Hold at minimum → samples are collected automatically
@@ -137,7 +137,7 @@ controller firmware 3.3.0 or newer. For wiring see [Physical gauges](gauges.md).
 
 - Check the USB cable and try a different port
 - Verify the device has been flashed with Trenino firmware (see **Firmware** section above)
-- Click **Scan Devices** to trigger a manual scan
+- Click **Scan** in the devices menu to trigger a manual scan
 - Check that no other application (e.g., the Arduino IDE) has the serial port open
 
 ### No Response from Train Controls

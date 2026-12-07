@@ -37,6 +37,8 @@ Manages physical device connections, input calibration, and I2C peripherals.
 - **I2cModule** - Schema for I2C-attached display modules (HT16K33 chip) with polymorphic params
 - **HT16K33** - Segment encoder and display driver for HT16K33 LED displays
 - **ConfigurationManager** - GenServer broadcasting input value changes
+- **InputFaults** - Tracks inputs disabled for the session by a wiring fault (reported by
+  firmware 3.6.0, or a calibrated lever stuck past its calibrated range)
 
 ### Firmware Domain (`lib/trenino/firmware/`)
 
@@ -50,7 +52,12 @@ Manages firmware releases, device definitions, and firmware uploads.
 - **FirmwareRelease** - GitHub release metadata with optional manifest
 - **FirmwareFile** - Individual firmware binaries per device environment
 - **Downloader** - Fetches releases and triggers registry reload
-- **Uploader** - Flashes firmware to devices using avrdude
+- **Uploader** - Flashes firmware to devices using avrdude, reporting progress parsed by **ProgressParser**
+- **UploadManager** - Runs uploads, several at once for boards that can update in parallel
+- **BoardDetection** - Works out a connected controller's board from the board id its
+  firmware reports (3.6.0) or its USB vendor and product id
+- **DeviceUpdate** - Whether a connected controller is outdated for a release and which
+  firmware file fits its board (Your Devices, Update all)
 
 ### Train Domain (`lib/trenino/train/`)
 
@@ -238,9 +245,11 @@ Binary protocol with message types:
 | 0x13 | ZeroGauge | App → Device | Re-zero an X27 gauge (firmware 3.3.0) |
 | 0x14 | SetRawStream | App → Device | Turn an analog input's raw sample stream on or off (firmware 3.5.0) |
 | 0x15 | RawSample | Device → App | One unfiltered 4 ms tick value while the raw stream is on |
+| 0x16 | InputFault | Device → App | An input went faulty or works again (firmware 3.6.0) |
 
 With firmware 3.5.0 the Configure payload of an analog input carries its filter
-`hysteresis` and `smoothing`; older firmware gets the legacy payload.
+`hysteresis` and `smoothing`; older firmware gets the legacy payload. The IdentityRequest
+can ask the firmware to append its board id to the IdentityResponse (firmware 3.6.0).
 
 ### Simulator API (Trenino ↔ Train Sim World)
 
