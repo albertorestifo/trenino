@@ -119,6 +119,10 @@ defmodule TreninoWeb.SettingsLive do
 
   defp status_label(%{status: :connected}), do: {:ok, "Connected"}
   defp status_label(%{status: :connecting}), do: {:busy, "Connecting"}
+  defp status_label(%{status: :error, last_error: :invalid_key}), do: {:error, "Failed"}
+
+  # The connection retries on its own with backoff; say so rather than "Failed".
+  defp status_label(%{status: :error, next_retry_at: %DateTime{}}), do: {:warn, "Reconnecting"}
   defp status_label(%{status: :error}), do: {:error, "Failed"}
   defp status_label(_status), do: {:warn, "Not connected"}
 

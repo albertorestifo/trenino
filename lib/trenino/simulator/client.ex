@@ -96,6 +96,24 @@ defmodule Trenino.Simulator.Client do
   end
 
   @doc """
+  Returns a copy of the client for connection attempts: a hung game gives up
+  after 3s instead of holding the attempt for ~30s, but a slow-yet-alive one
+  still has time to answer. No retries (the reconnect backoff retries).
+  """
+  @spec with_connect_timeouts(t()) :: t()
+  def with_connect_timeouts(%__MODULE__{} = client) do
+    req =
+      Req.merge(client.req,
+        receive_timeout: 3_000,
+        finch: [pool_timeout: 1_000],
+        max_retries: 0,
+        retry: false
+      )
+
+    %{client | req: req}
+  end
+
+  @doc """
   Lists available API commands.
 
   Returns information about the available API endpoints.

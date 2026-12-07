@@ -61,9 +61,17 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
   defp connect(port) do
     GenServer.cast(Connection, {:connect, port})
     assert_receive {:uart_started, uart_pid}, 1_000
-    assert_receive {:devices_updated, devices}, 1_000
-    assert %DeviceConnection{status: :connected} = Enum.find(devices, &(&1.port == port))
+    await_status(port, :connected)
     uart_pid
+  end
+
+  defp await_status(port, status) do
+    assert_receive {:devices_updated, devices}, 1_000
+
+    case Enum.find(devices, &(&1.port == port)) do
+      %DeviceConnection{status: ^status} = conn -> conn
+      _ -> await_status(port, status)
+    end
   end
 
   defp assert_connection_alive(conn_pid, conn_ref) do
@@ -73,8 +81,7 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
   end
 
   defp assert_port_failed(port) do
-    assert_receive {:devices_updated, devices}, 1_000
-    assert %DeviceConnection{status: :failed} = Enum.find(devices, &(&1.port == port))
+    await_status(port, :failed)
   end
 
   test "a UART process that times out while opening does not kill Connection", ctx do

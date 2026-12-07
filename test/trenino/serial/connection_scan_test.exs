@@ -92,6 +92,127 @@ defmodule Trenino.Serial.Connection.ScanTest do
     assert second.failures == 2
   end
 
+  defp await_gone(port) do
+    receive do
+      {:devices_updated, devices} ->
+        if Enum.any?(devices, &(&1.port == port)), do: await_gone(port), else: :ok
+    after
+      3_000 -> flunk("#{port} was never dropped")
+    end
+  end
+
+  defp collect_statuses(port, until_status, acc \\ []) do
+    receive do
+      {:devices_updated, devices} ->
+        case Enum.find(devices, &(&1.port == port)) do
+          %DeviceConnection{status: ^until_status} ->
+            Enum.reverse([until_status | acc])
+
+          %DeviceConnection{status: status} ->
+            collect_statuses(port, until_status, [status | acc])
+
+          nil ->
+            collect_statuses(port, until_status, acc)
+        end
+    after
+      3_000 -> flunk("#{port} never reached #{inspect(until_status)}: #{inspect(acc)}")
+    end
+  end
+
+  test "broadcasts every lifecycle transition of a failing attempt", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    plug_in(ports, @port)
+
+    statuses = collect_statuses(@port, :failed)
+
+    assert Enum.dedup(statuses) == [:connecting, :discovering, :disconnecting, :failed]
+  end
+
+  test "broadcasts the error of a failed discovery before cleanup ends", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid -> {:error, :eio} end)
+    plug_in(ports, @port)
+
+    conn = await_status(@port, :disconnecting)
+    assert conn.error_reason == "I/O error"
+  end
+
+  test "a stale discovery timeout from an earlier attempt does not kill a new attempt", %{
+    ports: ports
+  } do
+    test_pid = self()
+
+    stub(Discovery, :discover, fn _pid ->
+      send(test_pid, {:discovering, self()})
+
+      receive do
+        :release -> {:ok, %IdentityResponse{request_id: 1, version: "1.0.0", config_id: 1}}
+      end
+    end)
+
+    plug_in(ports, @port)
+    assert_receive {:discovering, discover_pid}, 3_000
+    await_status(@port, :discovering)
+
+    # The timer of an earlier attempt on the same port fires now.
+    send(Connection, {:discovery_timeout, @port, make_ref()})
+    send(Connection, {:cleanup_timeout, @port, make_ref()})
+    GenServer.cast(Connection, {:cleanup_complete, @port, make_ref()})
+    GenServer.cast(Connection, {:discovery_result, @port, make_ref(), {:error, :eio}})
+
+    assert %DeviceConnection{status: :discovering, error_reason: nil} =
+             Enum.find(Connection.list_devices(), &(&1.port == @port))
+
+    send(discover_pid, :release)
+    assert %DeviceConnection{status: :connected} = await_status(@port, :connected)
+  end
+
+  test "an attempt's own discovery timeout fails it with no_valid_response", %{ports: ports} do
+    test_pid = self()
+
+    stub(Discovery, :discover, fn _pid ->
+      send(test_pid, {:discovering, self()})
+      Process.sleep(:infinity)
+    end)
+
+    plug_in(ports, @port)
+    assert_receive {:discovering, _}, 3_000
+    conn = await_status(@port, :discovering)
+
+    send(Connection, {:discovery_timeout, @port, conn.attempt})
+
+    failed = await_status(@port, :failed)
+    assert failed.error_type == :no_valid_response
+  end
+
+  test "a failed port that vanished is dropped and a replugged board starts fresh", %{
+    ports: ports
+  } do
+    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    plug_in(ports, @port)
+
+    assert %DeviceConnection{failures: 1} = await_status(@port, :failed)
+
+    Agent.update(ports, &Map.delete(&1, @port))
+    await_gone(@port)
+    assert Enum.find(Connection.list_devices(), &(&1.port == @port)) == nil
+
+    # Plugged in again: retried at once with no inherited failures or backoff,
+    # although the 5s no_valid_response backoff of the old entry has not elapsed.
+    plug_in(ports, @port)
+    assert %DeviceConnection{failures: 1} = await_status(@port, :failed)
+  end
+
+  test "a failed port that is still enumerated is kept", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    plug_in(ports, @port)
+    await_status(@port, :failed)
+
+    send(Connection, :discover)
+
+    assert %DeviceConnection{status: :failed, failures: 1} =
+             Enum.find(Connection.list_devices(), &(&1.port == @port))
+  end
+
   describe "ports avrdude needs" do
     setup do
       test_pid = self()

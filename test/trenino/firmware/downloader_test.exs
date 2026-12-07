@@ -765,6 +765,23 @@ defmodule Trenino.Firmware.DownloaderTest do
       assert {:error, {:download_failed, 404}} = Downloader.download_firmware(uno_file.id)
     end
 
+    test "a download cut short leaves no cached file behind", %{
+      release: release,
+      uno_file: uno_file
+    } do
+      expect(Req, :get, fn _url, opts ->
+        # Part of the body arrives, then the connection drops.
+        Enum.into([":10000000DEAD"], Keyword.fetch!(opts, :into))
+        {:error, %Mint.TransportError{reason: :closed}}
+      end)
+
+      assert {:error, _} = Downloader.download_firmware(uno_file.id)
+
+      path = FilePath.firmware_path(%{uno_file | firmware_release: release})
+      refute File.exists?(path)
+      assert Path.wildcard(path <> ".part-*") == []
+    end
+
     test "returns error on network failure", %{uno_file: uno_file} do
       expect(Req, :get, fn _url, _opts ->
         {:error, %Mint.TransportError{reason: :timeout}}

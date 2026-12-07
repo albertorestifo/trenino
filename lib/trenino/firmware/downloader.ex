@@ -356,21 +356,29 @@ defmodule Trenino.Firmware.Downloader do
 
   # File download
 
+  # Downloads into a temporary file and renames it into place, so a partial
+  # download never looks like a cached file and two downloads of the same
+  # file (two devices updated at once) cannot interleave their writes.
   defp download_file(url, destination) do
     Logger.info("Downloading firmware from #{url}")
+    partial = "#{destination}.part-#{System.unique_integer([:positive])}"
 
-    case Req.get(url, into: File.stream!(destination), decode_body: false) do
-      {:ok, %{status: 200}} ->
-        Logger.info("Downloaded firmware to #{destination}")
-        {:ok, destination}
+    result =
+      case Req.get(url, into: File.stream!(partial), decode_body: false) do
+        {:ok, %{status: 200}} ->
+          with :ok <- File.rename(partial, destination) do
+            Logger.info("Downloaded firmware to #{destination}")
+            {:ok, destination}
+          end
 
-      {:ok, %{status: status}} ->
-        File.rm(destination)
-        {:error, {:download_failed, status}}
+        {:ok, %{status: status}} ->
+          {:error, {:download_failed, status}}
 
-      {:error, reason} ->
-        File.rm(destination)
-        {:error, reason}
-    end
+        {:error, reason} ->
+          {:error, reason}
+      end
+
+    File.rm(partial)
+    result
   end
 end

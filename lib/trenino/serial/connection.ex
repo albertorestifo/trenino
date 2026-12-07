@@ -364,22 +364,24 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_cast({:discovery_result, port, result}, state) do
+  def handle_cast({:discovery_result, port, attempt, result}, state) do
     case {State.get(state, port), result} do
-      {%DeviceConnection{status: :discovering} = conn, {:ok, identity}} ->
+      {%DeviceConnection{status: :discovering, attempt: ^attempt} = conn, {:ok, identity}} ->
         Logger.info("Discovered device #{inspect(identity)} on port #{port}")
         updated_state = State.put(state, DeviceConnection.mark_connected(conn, identity))
         broadcast_update(updated_state)
         {:noreply, updated_state}
 
-      {%DeviceConnection{status: :discovering}, {:error, reason}} ->
+      {%DeviceConnection{status: :discovering, attempt: ^attempt}, {:error, reason}} ->
         Logger.warning("Failed to discover device on port #{port}: #{inspect(reason)}")
         updated_state = State.update(state, port, &DeviceConnection.set_error_reason(&1, reason))
+        broadcast_update(updated_state)
         GenServer.cast(self(), {:disconnect, port})
         {:noreply, updated_state}
 
       _ ->
-        # Port changed state while the discovery Task was running (timed out, disconnected).
+        # Port changed state (or started a new attempt) while the discovery
+        # Task was running: timed out, disconnected.
         {:noreply, state}
     end
   end
@@ -398,7 +400,8 @@ defmodule Trenino.Serial.Connection do
 
       %DeviceConnection{pid: pid} = conn ->
         updated_state = State.put(state, DeviceConnection.mark_disconnecting(conn))
-        start_async_cleanup(port, pid)
+        broadcast_update(updated_state)
+        start_async_cleanup(port, pid, conn.attempt)
         {:noreply, updated_state}
     end
   end
@@ -416,17 +419,17 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_cast({:cleanup_complete, port}, state) do
+  def handle_cast({:cleanup_complete, port, attempt}, state) do
     case State.get(state, port) do
-      %DeviceConnection{status: :disconnecting} = conn ->
+      %DeviceConnection{status: :disconnecting, attempt: ^attempt} = conn ->
         Logger.debug("Cleanup complete for port #{port}")
         updated_state = State.put(state, DeviceConnection.mark_failed(conn))
         broadcast_update(updated_state)
         {:noreply, updated_state}
 
       _ ->
-        # Already failed (cleanup timeout), granted for upload meanwhile or no
-        # longer tracked.
+        # Already failed (cleanup timeout), granted for upload meanwhile, no
+        # longer tracked, or cleanup of an earlier attempt on this port.
         {:noreply, state}
     end
   end
@@ -512,9 +515,9 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_info({:cleanup_timeout, port}, state) do
+  def handle_info({:cleanup_timeout, port, attempt}, state) do
     case State.get(state, port) do
-      %DeviceConnection{status: :disconnecting} = conn ->
+      %DeviceConnection{status: :disconnecting, attempt: ^attempt} = conn ->
         Logger.warning("Cleanup timeout for port #{port}, forcing to failed state")
         updated_state = State.put(state, DeviceConnection.mark_failed(conn))
         broadcast_update(updated_state)
@@ -527,19 +530,21 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_info({:discovery_timeout, port}, state) do
+  def handle_info({:discovery_timeout, port, attempt}, state) do
     case State.get(state, port) do
-      %DeviceConnection{status: :discovering} ->
+      %DeviceConnection{status: :discovering, attempt: ^attempt} ->
         Logger.warning("Discovery timeout for port #{port}")
         # Store the error reason before disconnecting
         updated_state =
           State.update(state, port, &DeviceConnection.set_error_reason(&1, :no_valid_response))
 
+        broadcast_update(updated_state)
         GenServer.cast(self(), {:disconnect, port})
         {:noreply, updated_state}
 
       _ ->
-        # Already progressed past discovering
+        # Already progressed past discovering, or the timer belongs to an
+        # earlier attempt on this port
         {:noreply, state}
     end
   end
@@ -700,12 +705,14 @@ defmodule Trenino.Serial.Connection do
       {:ok, ports} ->
         if state.enumerate_failing?, do: Logger.info("Serial port enumeration recovered")
 
+        %State{} = pruned_state = prune_vanished_failed_ports(state, Map.keys(ports))
+
         ports
         |> Enum.reject(fn {_port, info} -> bootloader_port?(info) end)
         |> Map.new(fn {port, info} -> {port, BoardDetection.usb_ids(info)} end)
-        |> connect_eligible_ports(state)
+        |> connect_eligible_ports(pruned_state)
 
-        %State{state | enumerate_failing?: false}
+        %State{pruned_state | enumerate_failing?: false}
 
       {:error, error} ->
         # Environmental (the native helper cannot run). Warn once per failure
@@ -718,6 +725,24 @@ defmodule Trenino.Serial.Connection do
         end
 
         %State{state | enumerate_failing?: true}
+    end
+  end
+
+  # A failed port that is no longer enumerated was unplugged. Forget it so it
+  # stops showing as failed, and so a board plugged in again under the same
+  # name starts with no failures instead of inheriting the old backoff. Only
+  # :failed entries are dropped; ports that are uploading, connecting or
+  # connected are managed by their own flows.
+  defp prune_vanished_failed_ports(%State{ports: tracked} = state, enumerated) do
+    vanished =
+      for {port, %DeviceConnection{status: :failed}} <- tracked, port not in enumerated, do: port
+
+    if vanished == [] do
+      state
+    else
+      pruned_state = Enum.reduce(vanished, state, &State.delete(&2, &1))
+      broadcast_update(pruned_state)
+      pruned_state
     end
   end
 
@@ -788,6 +813,9 @@ defmodule Trenino.Serial.Connection do
       |> DeviceConnection.put_usb_ids(usb_ids)
 
     state_with_conn = State.put(state, conn)
+    # Show "Connecting" right away: opening the port can take a moment and a
+    # retried port would otherwise keep showing "Failed" until the handshake ends.
+    broadcast_update(state_with_conn)
 
     # UART.open is a GenServer.call to the UART process. If the UART process's
     # internal port communication times out, it calls exit(:port_timed_out),
@@ -809,8 +837,15 @@ defmodule Trenino.Serial.Connection do
       :ok ->
         Logger.info("Connected to device on port #{port}")
         updated_state = State.update(state_with_conn, port, &DeviceConnection.mark_discovering/1)
-        # Schedule discovery timeout failsafe
-        Process.send_after(self(), {:discovery_timeout, port}, @discovery_timeout_ms)
+        broadcast_update(updated_state)
+        # Schedule discovery timeout failsafe, tagged with this attempt so it
+        # cannot kill a later attempt on the same port
+        Process.send_after(
+          self(),
+          {:discovery_timeout, port, conn.attempt},
+          @discovery_timeout_ms
+        )
+
         GenServer.cast(self(), {:check_device, port})
         {:noreply, updated_state}
 
@@ -824,12 +859,13 @@ defmodule Trenino.Serial.Connection do
             |> DeviceConnection.mark_disconnecting()
           end)
 
-        start_async_cleanup(port, pid)
+        broadcast_update(updated_state)
+        start_async_cleanup(port, pid, conn.attempt)
         {:noreply, updated_state}
     end
   end
 
-  defp do_discover(%DeviceConnection{port: port}, pid, state) do
+  defp do_discover(%DeviceConnection{port: port, attempt: attempt}, pid, state) do
     # Discovery is performed in a Task so the GenServer stays responsive
     # to other messages (send_message calls, UART data from connected devices)
     # while waiting for the 3-second DTR settle delay and identity handshake.
@@ -844,15 +880,15 @@ defmodule Trenino.Serial.Connection do
           :exit, reason -> {:error, exit_reason(reason)}
         end
 
-      GenServer.cast(__MODULE__, {:discovery_result, port, result})
+      GenServer.cast(__MODULE__, {:discovery_result, port, attempt, result})
     end)
 
     {:noreply, state}
   end
 
-  defp start_async_cleanup(port, pid) do
+  defp start_async_cleanup(port, pid, attempt) do
     # Schedule a failsafe timeout in case the task crashes
-    Process.send_after(self(), {:cleanup_timeout, port}, @cleanup_timeout_ms)
+    Process.send_after(self(), {:cleanup_timeout, port, attempt}, @cleanup_timeout_ms)
 
     Task.start(fn ->
       try do
@@ -863,7 +899,7 @@ defmodule Trenino.Serial.Connection do
       end
 
       # Always notify completion, even if cleanup had errors
-      GenServer.cast(__MODULE__, {:cleanup_complete, port})
+      GenServer.cast(__MODULE__, {:cleanup_complete, port, attempt})
     end)
   end
 

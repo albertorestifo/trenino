@@ -36,7 +36,13 @@ defmodule Trenino.Simulator.ConnectionBackendTest do
     @impl true
     def check(handle) do
       send(test_pid(), {:backend_check, handle})
-      reply(:check, {:ok, %{"bridge" => "0.2.0"}})
+
+      # A function reply runs in the calling (task) process, so a test can
+      # hold a check open.
+      case reply(:check, {:ok, %{"bridge" => "0.2.0"}}) do
+        fun when is_function(fun, 0) -> fun.()
+        result -> result
+      end
     end
 
     @impl true
@@ -90,6 +96,23 @@ defmodule Trenino.Simulator.ConnectionBackendTest do
   defp put_reply(key, value) do
     replies = Application.get_env(:trenino, :stub_backend_replies, %{})
     Application.put_env(:trenino, :stub_backend_replies, Map.put(replies, key, value))
+  end
+
+  # Health checks run off the GenServer: poll until the status matches.
+  defp await_status(fun, attempts \\ 100) do
+    status = Connection.get_status()
+
+    cond do
+      fun.(status) ->
+        status
+
+      attempts == 0 ->
+        flunk("status never matched, last: #{inspect(status)}")
+
+      true ->
+        Process.sleep(10)
+        await_status(fun, attempts - 1)
+    end
   end
 
   defp start_connected do
@@ -156,14 +179,15 @@ defmodule Trenino.Simulator.ConnectionBackendTest do
     send(Process.whereis(Connection), :health_check)
     assert_receive {:backend_check, ^handle}
 
-    state = Connection.get_status()
-    assert state.status == :connected
-    assert state.health_failures == 1
+    assert %ConnectionState{status: :connected, health_failures: 1} =
+             await_status(&(&1.health_failures == 1))
 
     put_reply(:check, {:ok, %{"bridge" => "0.2.0"}})
     send(Process.whereis(Connection), :health_check)
     assert_receive {:backend_check, ^handle}
-    assert %ConnectionState{status: :connected, health_failures: 0} = Connection.get_status()
+
+    assert %ConnectionState{status: :connected, health_failures: 0} =
+             await_status(&(&1.health_failures == 0))
   end
 
   test "disconnect releases the handle" do
@@ -191,5 +215,156 @@ defmodule Trenino.Simulator.ConnectionBackendTest do
     assert_receive {:simulator_status_changed, %ConnectionState{status: :connected}}, 1_000
     assert_receive {:backend_check, new_handle}
     refute new_handle == handle
+  end
+
+  describe "reconnect backoff" do
+    test "retry_delay_ms/1 follows 2s, 4s, 8s and stays at 15s" do
+      assert Enum.map(1..6, &Connection.retry_delay_ms/1) ==
+               [2_000, 4_000, 8_000, 15_000, 15_000, 15_000]
+    end
+
+    test "failed attempts back off and a manual retry starts over" do
+      Application.put_env(:trenino, :simulator_retry_backoff_ms, [10, 20, 30])
+      on_exit(fn -> Application.delete_env(:trenino, :simulator_retry_backoff_ms) end)
+
+      put_reply(:check, {:error, :econnrefused})
+      start_supervised!({Connection, []})
+
+      assert_receive {:simulator_status_changed,
+                      %ConnectionState{status: :error, retry_attempt: 1}},
+                     1_000
+
+      assert_receive {:simulator_status_changed,
+                      %ConnectionState{
+                        status: :error,
+                        retry_attempt: 2,
+                        next_retry_at: %DateTime{}
+                      }},
+                     1_000
+
+      assert_receive {:simulator_status_changed,
+                      %ConnectionState{status: :error, retry_attempt: 3}},
+                     1_000
+
+      # Long delay now, so only the manual retry runs.
+      Application.put_env(:trenino, :simulator_retry_backoff_ms, [60_000])
+      assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
+      Process.sleep(50)
+      flush_status()
+
+      Connection.retry_connection()
+
+      assert_receive {:simulator_status_changed,
+                      %ConnectionState{status: :error, retry_attempt: 1}},
+                     1_000
+    end
+
+    test "a success clears the retry info" do
+      Application.put_env(:trenino, :simulator_retry_backoff_ms, [10])
+      on_exit(fn -> Application.delete_env(:trenino, :simulator_retry_backoff_ms) end)
+
+      put_reply(:check, {:error, :econnrefused})
+      start_supervised!({Connection, []})
+      assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
+
+      put_reply(:check, {:ok, %{"bridge" => "0.2.0"}})
+
+      assert_receive {:simulator_status_changed, %ConnectionState{status: :connected} = status},
+                     1_000
+
+      assert status.retry_attempt == 0
+      assert status.next_retry_at == nil
+    end
+
+    test "repeated retry_connection never stacks retry timers" do
+      Application.put_env(:trenino, :simulator_retry_backoff_ms, [60_000])
+      on_exit(fn -> Application.delete_env(:trenino, :simulator_retry_backoff_ms) end)
+
+      put_reply(:check, {:error, :econnrefused})
+      pid = start_supervised!({Connection, []})
+      assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
+
+      first = :sys.get_state(pid).retry_timer
+      assert is_reference(first)
+
+      for _ <- 1..3 do
+        flush_status()
+        Connection.retry_connection()
+        assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
+      end
+
+      current = :sys.get_state(pid).retry_timer
+      assert is_reference(current)
+      refute current == first
+      assert :erlang.read_timer(first) == false
+      assert is_integer(:erlang.read_timer(current))
+    end
+
+    test "no retry timer runs while connected" do
+      start_connected()
+      pid = Process.whereis(Connection)
+      assert :sys.get_state(pid).retry_timer == nil
+    end
+  end
+
+  describe "check_now/0" do
+    test "runs a health check right away, debounced" do
+      handle = start_connected()
+      flush_status()
+
+      Connection.check_now()
+      assert_receive {:backend_check, ^handle}, 1_000
+
+      Connection.check_now()
+      refute_receive {:backend_check, _}, 150
+    end
+
+    test "is ignored while a failure streak is already being re-checked" do
+      handle = start_connected()
+      put_reply(:check, {:error, :timeout})
+      send(Process.whereis(Connection), :health_check)
+      assert_receive {:backend_check, ^handle}
+      await_status(&(&1.health_failures == 1))
+
+      Connection.check_now()
+      refute_receive {:backend_check, _}, 150
+    end
+  end
+
+  test "a health check in flight does not block get_status/0 and is not doubled" do
+    handle = start_connected()
+    test_pid = self()
+
+    put_reply(:check, fn ->
+      send(test_pid, {:blocked, self()})
+
+      receive do
+        :release -> {:ok, %{"bridge" => "0.2.0"}}
+      end
+    end)
+
+    send(Process.whereis(Connection), :health_check)
+    assert_receive {:backend_check, ^handle}
+    assert_receive {:blocked, task}
+
+    {micros, status} = :timer.tc(&Connection.get_status/0)
+    assert status.status == :connected
+    assert micros < 500_000
+
+    send(Process.whereis(Connection), :health_check)
+    refute_receive {:backend_check, _}, 100
+
+    send(task, :release)
+
+    assert %ConnectionState{status: :connected, health_failures: 0} =
+             await_status(& &1.last_check)
+  end
+
+  defp flush_status do
+    receive do
+      {:simulator_status_changed, _} -> flush_status()
+    after
+      20 -> :ok
+    end
   end
 end

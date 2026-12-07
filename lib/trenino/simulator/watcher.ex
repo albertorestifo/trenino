@@ -184,6 +184,7 @@ defmodule Trenino.Simulator.Watcher do
 
       {:error, reason} ->
         Logger.debug("[Simulator.Watcher] Poll failed: #{inspect(reason)}")
+        Connection.check_now()
         {:noreply, state}
     end
   end
@@ -191,11 +192,13 @@ defmodule Trenino.Simulator.Watcher do
   def handle_info({:poll_timeout, ref}, %State{task: %Task{ref: ref} = task} = state) do
     Logger.warning("[Simulator.Watcher] Poll timed out")
     Task.shutdown(task, :brutal_kill)
+    Connection.check_now()
     {:noreply, %{state | task: nil}}
   end
 
   def handle_info({:DOWN, ref, :process, _, reason}, %State{task: %Task{ref: ref}} = state) do
     Logger.warning("[Simulator.Watcher] Poll crashed: #{inspect(reason)}")
+    Connection.check_now()
     {:noreply, %{state | task: nil}}
   end
 
