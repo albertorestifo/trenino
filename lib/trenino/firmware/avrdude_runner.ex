@@ -15,6 +15,8 @@ defmodule Trenino.Firmware.AvrdudeRunner do
 
   require Logger
 
+  alias Trenino.Firmware.ProgressParser
+
   @type progress_callback :: (integer(), String.t() -> any())
 
   @collect_timeout_ms 120_000
@@ -24,7 +26,8 @@ defmodule Trenino.Firmware.AvrdudeRunner do
 
   Returns `{:ok, output}` on exit status 0 or `{:error, output}` on non-zero exit,
   with a final `[avrdude exited with status N]` line appended on failure.
-  Calls `progress_callback.(percent, message)` for each progress line detected.
+  Calls `progress_callback.(percent, message)` as progress is detected, across
+  chunk boundaries (see `Trenino.Firmware.ProgressParser`).
   """
   @spec run(String.t(), [String.t()], progress_callback() | nil) ::
           {:ok, String.t()} | {:error, String.t()}
@@ -40,26 +43,25 @@ defmodule Trenino.Firmware.AvrdudeRunner do
     case Port.info(port, :os_pid) do
       {:os_pid, os_pid} ->
         watcher = start_watcher(os_pid)
-        result = collect_output(port, os_pid, "", progress_callback)
+        result = collect_output(port, os_pid, "", progress_callback, ProgressParser.new())
         send(watcher, :avrdude_finished)
         result
 
       # avrdude already exited and the port closed; its output and exit
       # status are still in the mailbox and there is nothing left to kill.
       nil ->
-        collect_output(port, nil, "", progress_callback)
+        collect_output(port, nil, "", progress_callback, ProgressParser.new())
     end
   end
 
   # avrdude echoes raw bytes from the device (e.g. a running sketch answering
   # bootloader commands), so the output is not guaranteed to be valid UTF-8.
   # Sanitize it before it reaches Logger, the database or Sentry.
-  defp collect_output(port, os_pid, acc, progress_callback) do
+  defp collect_output(port, os_pid, acc, progress_callback, parser) do
     receive do
       {^port, {:data, data}} ->
-        new_acc = acc <> data
-        if progress_callback, do: parse_progress(data, progress_callback)
-        collect_output(port, os_pid, new_acc, progress_callback)
+        parser = report_progress(parser, data, progress_callback)
+        collect_output(port, os_pid, acc <> data, progress_callback, parser)
 
       {^port, {:exit_status, 0}} ->
         {:ok, String.replace_invalid(acc)}
@@ -113,22 +115,11 @@ defmodule Trenino.Firmware.AvrdudeRunner do
       :ok
   end
 
-  defp parse_progress(data, callback) do
-    lines = String.split(data, "\n")
+  defp report_progress(parser, _data, nil), do: parser
 
-    Enum.each(lines, fn line ->
-      case Regex.run(~r/(Reading|Writing|Verifying)\s+\|.*?\|\s+(\d+)%/, line) do
-        [_, operation, percent_str] ->
-          percent = String.to_integer(percent_str)
-          callback.(percent, format_operation(operation, percent))
-
-        nil ->
-          :ok
-      end
-    end)
+  defp report_progress(parser, data, callback) do
+    {parser, events} = ProgressParser.feed(parser, data)
+    Enum.each(events, fn {percent, message} -> callback.(percent, message) end)
+    parser
   end
-
-  defp format_operation("Reading", _percent), do: "Reading device..."
-  defp format_operation("Writing", percent), do: "Writing flash (#{percent}%)"
-  defp format_operation("Verifying", percent), do: "Verifying (#{percent}%)"
 end

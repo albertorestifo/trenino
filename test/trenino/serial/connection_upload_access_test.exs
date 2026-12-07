@@ -69,9 +69,17 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
   defp connect(port) do
     GenServer.cast(Connection, {:connect, port})
     assert_receive {:uart_started, uart_pid}, 1_000
-    assert_receive {:devices_updated, devices}, 1_000
-    assert %DeviceConnection{status: :connected} = Enum.find(devices, &(&1.port == port))
+    await_status(port, :connected)
     uart_pid
+  end
+
+  defp await_status(port, status) do
+    assert_receive {:devices_updated, devices}, 1_000
+
+    case Enum.find(devices, &(&1.port == port)) do
+      %DeviceConnection{status: ^status} = conn -> conn
+      _ -> await_status(port, status)
+    end
   end
 
   defp flush_device_updates(count \\ 0) do
@@ -217,7 +225,8 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       assert %DeviceConnection{status: :failed} =
                Enum.find(Connection.list_devices(), &(&1.port == port))
 
-      assert flush_device_updates() == 1
+      # Disconnecting is broadcast once, then failed once.
+      assert flush_device_updates() == 2
     end
 
     test "a cleanup finishing after the port was granted for upload keeps it reserved" do

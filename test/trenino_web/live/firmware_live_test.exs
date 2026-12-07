@@ -6,6 +6,7 @@ defmodule TreninoWeb.FirmwareLiveTest do
 
   alias Trenino.Firmware
   alias Trenino.Firmware.FilePath
+  alias Trenino.Firmware.UploadManager
   alias Trenino.Serial.Connection
   alias Trenino.Serial.Connection.DeviceConnection
 
@@ -49,12 +50,42 @@ defmodule TreninoWeb.FirmwareLiveTest do
 
     log =
       capture_log([level: :error], fn ->
-        html = render_hook(view, "start_upload", %{})
-        assert html =~ "The upload could not start"
+        render_hook(view, "start_upload", %{})
+        assert render_async(view) =~ "The upload could not start"
       end)
 
     refute log =~ "could not start"
     assert Process.alive?(view.pid)
+  end
+
+  test "the page stays responsive while the upload starts, and a cancel then applies", %{
+    conn: conn
+  } do
+    test_pid = self()
+    stub(Connection, :enumerate_ports, fn -> ["COM3"] end)
+
+    # Hold the port handoff until the test lets it go.
+    stub(UploadManager, :start_upload, fn "COM3", "uno", _file_id ->
+      send(test_pid, {:starting, self()})
+      receive do: (:go -> {:ok, "upload-1"})
+    end)
+
+    stub(UploadManager, :cancel_upload, fn id -> send(test_pid, {:cancelled, id}) end)
+
+    {:ok, view, _html} = live(conn, ~p"/firmware?port=COM3")
+    render_hook(view, "select_environment", %{"environment" => "uno"})
+    render_hook(view, "start_upload", %{})
+    assert_receive {:starting, starter}
+
+    # The LiveView answers while the start is in progress.
+    assert render(view) =~ "Preparing update..."
+    render_hook(view, "cancel_upload", %{})
+    assert render(view) =~ "Cancelling..."
+    refute_received {:cancelled, _}
+
+    send(starter, :go)
+    render_async(view)
+    assert_received {:cancelled, "upload-1"}
   end
 
   describe "devices with a known board" do
@@ -115,6 +146,31 @@ defmodule TreninoWeb.FirmwareLiveTest do
       refute has_element?(view, "#environment-selection-form")
       send(runner, :finish)
       assert_receive {:upload_completed, _, _}, 2_000
+    end
+
+    test "shows a spinner with the status, and a bar only once a percentage is known", %{
+      conn: conn
+    } do
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      show_devices(view, [device("COM3", board: "uno", board_source: :device)])
+
+      send(view.pid, {:upload_started, "up-1", "COM3", "uno"})
+
+      send(
+        view.pid,
+        {:upload_progress, "up-1", 0, "Connecting to bootloader (115200 baud)..."}
+      )
+
+      html = render(view)
+      assert html =~ "Connecting to bootloader (115200 baud)..."
+      assert html =~ "animate-spin"
+      refute html =~ "<progress"
+
+      send(view.pid, {:upload_progress, "up-1", 35, "Writing firmware (50%)"})
+      html = render(view)
+      assert html =~ "Writing firmware (50%)"
+      assert html =~ ~s(<progress)
+      assert html =~ ~s(value="35")
     end
 
     test "a device with an unknown board opens the upload modal on its port", %{conn: conn} do

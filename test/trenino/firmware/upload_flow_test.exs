@@ -104,6 +104,132 @@ defmodule Trenino.Firmware.UploadFlowTest do
     end
   end
 
+  describe "fast baud pass" do
+    # Records every avrdude call as {baud, attempts_flag?} and answers per baud.
+    defp stub_by_baud(answers) do
+      {:ok, calls} = Agent.start_link(fn -> [] end)
+
+      stub(AvrdudeRunner, :run, fn _path, args, _cb ->
+        baud = Enum.at(args, Enum.find_index(args, &(&1 == "-b")) + 1)
+        fast? = ["-x", "attempts=2"] == Enum.take(args, -2)
+        Agent.update(calls, &(&1 ++ [{baud, fast?}]))
+        answers.(baud, fast?)
+      end)
+
+      calls
+    end
+
+    test "finds the old-bootloader rate with short attempts, then flashes there", %{
+      hex_file: hex_file
+    } do
+      calls =
+        stub_by_baud(fn
+          "115200", _ -> {:error, AvrdudeFixtures.old_bootloader_nano_115200_fail()}
+          "57600", _ -> {:ok, AvrdudeFixtures.successful_upload()}
+        end)
+
+      test_pid = self()
+      cb = fn percent, msg -> send(test_pid, {:progress, percent, msg}) end
+
+      assert {:ok, _} = Uploader.upload("COM3", "nanoatmega328", hex_file, cb)
+      # No full-length failing run at 115200 happened.
+      assert Agent.get(calls, & &1) == [{"115200", true}, {"57600", true}]
+
+      assert_received {:progress, 0, "Preparing board..."}
+      assert_received {:progress, 0, "Connecting to bootloader (115200 baud)..."}
+      assert_received {:progress, 0, "No answer, trying 57600 baud (older bootloader)..."}
+    end
+
+    test "a wrong-board answer at one rate does not stop the next rate", %{hex_file: hex_file} do
+      calls =
+        stub_by_baud(fn
+          "115200", _ -> {:error, AvrdudeFixtures.avrdude8_signature_mismatch()}
+          "57600", _ -> {:ok, AvrdudeFixtures.successful_upload()}
+        end)
+
+      assert {:ok, _} = Uploader.upload("COM3", "nanoatmega328", hex_file)
+      assert Agent.get(calls, & &1) == [{"115200", true}, {"57600", true}]
+    end
+
+    test "falls back to the full sequence when no rate answers quickly", %{hex_file: hex_file} do
+      calls =
+        stub_by_baud(fn
+          "115200", true -> {:error, AvrdudeFixtures.old_bootloader_nano_115200_fail()}
+          "57600", true -> {:error, AvrdudeFixtures.old_bootloader_nano_115200_fail()}
+          # A slow board that needs the default ten attempts.
+          "115200", false -> {:ok, AvrdudeFixtures.successful_upload()}
+        end)
+
+      assert {:ok, _} = Uploader.upload("COM3", "nanoatmega328", hex_file)
+
+      assert Agent.get(calls, & &1) == [
+               {"115200", true},
+               {"57600", true},
+               {"115200", false}
+             ]
+    end
+
+    test "reports the failure after the fast pass and the full sequence both fail", %{
+      hex_file: hex_file
+    } do
+      calls =
+        stub_by_baud(fn _, _ -> {:error, AvrdudeFixtures.old_bootloader_nano_115200_fail()} end)
+
+      assert {:error, :bootloader_not_responding, _} =
+               Uploader.upload("COM3", "nanoatmega328", hex_file)
+
+      assert Agent.get(calls, & &1) == [
+               {"115200", true},
+               {"57600", true},
+               {"115200", false},
+               {"57600", false}
+             ]
+    end
+
+    test "a verification failure after the board answered is final", %{hex_file: hex_file} do
+      calls =
+        stub_by_baud(fn _, _ -> {:error, AvrdudeFixtures.verification_error()} end)
+
+      assert {:error, :verification_failed, _} =
+               Uploader.upload("COM3", "nanoatmega328", hex_file)
+
+      assert Agent.get(calls, & &1) == [{"115200", true}]
+    end
+
+    test "a verification failure after a sync retry is not flashed again", %{hex_file: hex_file} do
+      # The board needed a second sync attempt, then wrote and failed to verify.
+      output =
+        "Warning: attempt 1 of 2: not in sync: resp=0x00\n" <>
+          "Device signature = 1E 95 0F (ATmega328P)\n" <>
+          "Writing | ################################################## | 100% 4.10s\n" <>
+          "Reading | ################################################## | 100% 3.20s\n" <>
+          "Error: flash verification mismatch\n"
+
+      calls = stub_by_baud(fn _, _ -> {:error, output} end)
+
+      assert {:error, :verification_failed, _} =
+               Uploader.upload("COM3", "nanoatmega328", hex_file)
+
+      assert Agent.get(calls, & &1) == [{"115200", true}]
+    end
+
+    test "a sync error after writing started is final, not a reason to try another rate", %{
+      hex_file: hex_file
+    } do
+      output =
+        "Device signature = 1E 95 0F (ATmega328P)\n" <>
+          "Writing | ###################### \n" <>
+          "Error: programmer is not responding\n"
+
+      calls = stub_by_baud(fn _, _ -> {:error, output} end)
+
+      assert {:error, :bootloader_not_responding, _} =
+               Uploader.upload("COM3", "nanoatmega328", hex_file)
+
+      assert Agent.get(calls, & &1) == [{"115200", true}]
+    end
+  end
+
   describe "1200bps touch + bootloader port polling" do
     test "succeeds when bootloader COM port takes three polls to appear (Windows scenario)", %{
       hex_file: hex_file

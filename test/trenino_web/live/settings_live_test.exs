@@ -89,6 +89,26 @@ defmodule TreninoWeb.SettingsLiveTest do
       )
 
       assert has_element?(view, "#simulator-simrail", "Connected")
+
+      send(
+        view.pid,
+        {:simulator_status_changed,
+         %Trenino.Simulator.ConnectionState{
+           status: :error,
+           last_error: :timeout,
+           next_retry_at: DateTime.utc_now()
+         }}
+      )
+
+      assert has_element?(view, "#simulator-simrail", "Reconnecting")
+
+      send(
+        view.pid,
+        {:simulator_status_changed,
+         %Trenino.Simulator.ConnectionState{status: :error, last_error: :timeout}}
+      )
+
+      assert has_element?(view, "#simulator-simrail", "Failed")
     end
   end
 

@@ -24,6 +24,9 @@ defmodule Trenino.Firmware.Uploader do
     "arduino" => [57_600, 115_200]
   }
 
+  # Sync attempts per rate in the fast pass (avrdude's default is 10).
+  @fast_sync_attempts 2
+
   @bootloader_initial_wait_ms 100
   @bootloader_poll_interval_ms 100
   # Windows installs the bootloader's driver the first time it appears, which
@@ -78,12 +81,13 @@ defmodule Trenino.Firmware.Uploader do
   def upload(port, environment, hex_file_path, progress_callback)
       when is_binary(environment) do
     start_time = System.monotonic_time(:millisecond)
+    report_progress(progress_callback, 0, "Preparing board...")
 
     with {:ok, avrdude_path} <- Avrdude.executable_path(),
          {:ok, config} <- DeviceRegistry.get_device_config(environment),
          :ok <- verify_hex_file(hex_file_path),
-         {:ok, upload_port} <- maybe_trigger_bootloader(port, config) do
-      upload_with_retries(
+         {:ok, upload_port} <- maybe_trigger_bootloader(port, config, progress_callback) do
+      upload_with_baud_probe(
         avrdude_path,
         config,
         upload_port,
@@ -99,6 +103,76 @@ defmodule Trenino.Firmware.Uploader do
         error
     end
   end
+
+  # Boards whose bootloader speed is uncertain (old-bootloader Nano clones
+  # answer at 57600, not the 115200 of the manifest) first get a fast pass:
+  # the full upload at each candidate rate with only 2 sync attempts, so a
+  # wrong rate fails in seconds instead of avrdude's default ten attempts. The
+  # first rate that answers does the whole flash. If no rate answers (a slow
+  # board may need more than 2 attempts), the unchanged sequence of full attempts
+  # runs afterwards, so this is never less reliable than not probing.
+  defp upload_with_baud_probe(avrdude_path, config, port, hex_file_path, callback, start_time) do
+    case retryable_baud_rates(config.programmer, config.baud_rate) do
+      [] ->
+        report_progress(callback, 0, "Connecting to bootloader...")
+        upload_with_retries(avrdude_path, config, port, hex_file_path, callback, start_time)
+
+      alternates ->
+        rates = [config.baud_rate | alternates]
+
+        case fast_pass(avrdude_path, config, port, hex_file_path, callback, rates, true) do
+          {:ok, output} ->
+            finish_upload(output, start_time)
+
+          {:error, error_type, output} ->
+            {:error, error_type, output}
+
+          :not_answered ->
+            report_progress(callback, 0, "No answer yet, retrying with more attempts...")
+            upload_with_retries(avrdude_path, config, port, hex_file_path, callback, start_time)
+        end
+    end
+  end
+
+  defp fast_pass(_avrdude_path, _config, _port, _hex, _cb, [], _first?), do: :not_answered
+
+  defp fast_pass(avrdude_path, config, port, hex_file_path, callback, [baud | rest], first?) do
+    report_progress(callback, 0, connect_message(baud, first?))
+    rate_config = %{config | baud_rate: baud}
+
+    case attempt_upload(avrdude_path, rate_config, port, hex_file_path, callback,
+           attempts: @fast_sync_attempts
+         ) do
+      {:ok, output} ->
+        {:ok, output}
+
+      # Nothing (or garbage, which can read as a bad signature) answered at
+      # this rate: try the next one. Once avrdude started writing, the board
+      # did answer here, so the result is real and the board is not flashed again.
+      {:error, type, output} when type in [:bootloader_not_responding, :wrong_board_type] ->
+        if flash_started?(output) do
+          {:error, type, output}
+        else
+          fast_pass(avrdude_path, config, port, hex_file_path, callback, rest, false)
+        end
+
+      # Let the regular sequence handle a missing port (it retries once).
+      {:error, :port_not_found, _output} ->
+        :not_answered
+
+      # The board answered, so these are real results, not a reason to flash again.
+      {:error, type, output} ->
+        {:error, type, output}
+    end
+  end
+
+  defp flash_started?(output), do: output =~ ~r/Writing\s+\|/i
+
+  defp connect_message(baud, true), do: "Connecting to bootloader (#{baud} baud)..."
+  defp connect_message(baud, false), do: "No answer, trying #{baud} baud#{older_note(baud)}..."
+
+  defp older_note(baud) when baud < 115_200, do: " (older bootloader)"
+  defp older_note(_baud), do: ""
 
   defp upload_with_retries(avrdude_path, config, port, hex_file_path, callback, start_time) do
     case attempt_upload(avrdude_path, config, port, hex_file_path, callback) do
@@ -125,8 +199,8 @@ defmodule Trenino.Firmware.Uploader do
   end
 
   # Run avrdude once with the given config, return {:ok, output} or {:error, type, output}
-  defp attempt_upload(avrdude_path, config, port, hex_file_path, callback) do
-    args = build_args(config, port, hex_file_path)
+  defp attempt_upload(avrdude_path, config, port, hex_file_path, callback, opts \\ []) do
+    args = build_args(config, port, hex_file_path, opts)
     Logger.info("Running avrdude: #{avrdude_path} #{Enum.join(args, " ")}")
 
     case AvrdudeRunner.run(avrdude_path, args, callback) do
@@ -206,7 +280,7 @@ defmodule Trenino.Firmware.Uploader do
          start_time
        ) do
     Logger.info("Retrying with alternate baud rate: #{baud}")
-    report_progress(cb, 0, "Retrying at #{baud} baud...")
+    report_progress(cb, 0, connect_message(baud, false))
     alt_config = %{config | baud_rate: baud}
 
     case attempt_upload(avrdude_path, alt_config, port, hex, cb) do
@@ -225,7 +299,8 @@ defmodule Trenino.Firmware.Uploader do
   defp report_progress(callback, percent, message), do: callback.(percent, message)
 
   # Trigger bootloader on boards that need 1200bps touch (Leonardo, Micro, Pro Micro)
-  defp maybe_trigger_bootloader(port, %{use_1200bps_touch: true}) do
+  defp maybe_trigger_bootloader(port, %{use_1200bps_touch: true}, callback) do
+    report_progress(callback, 0, "Resetting board...")
     Logger.info("Triggering bootloader with 1200bps touch on #{port}")
 
     ports_before =
@@ -242,6 +317,7 @@ defmodule Trenino.Firmware.Uploader do
               Process.sleep(@bootloader_initial_wait_ms)
               Circuits.UART.close(uart)
               Logger.info("Waiting for bootloader to start...")
+              report_progress(callback, 0, "Waiting for bootloader port...")
               touched_at = System.monotonic_time(:millisecond)
               poll_for_bootloader_port(port, ports_before, false, touched_at)
 
@@ -259,7 +335,7 @@ defmodule Trenino.Firmware.Uploader do
     end
   end
 
-  defp maybe_trigger_bootloader(port, _config), do: {:ok, port}
+  defp maybe_trigger_bootloader(port, _config, _callback), do: {:ok, port}
 
   defp poll_for_bootloader_port(original_port, ports_before, seen_gone?, touched_at) do
     case get_available_ports() do
@@ -400,7 +476,7 @@ defmodule Trenino.Firmware.Uploader do
   end
 
   # Build avrdude command arguments
-  defp build_args(config, port, hex_file_path) do
+  defp build_args(config, port, hex_file_path, opts) do
     conf_args =
       case Avrdude.conf_path() do
         {:ok, path} -> ["-C", path]
@@ -421,8 +497,11 @@ defmodule Trenino.Firmware.Uploader do
         "-U",
         "flash:w:#{avrdude_hex_path(hex_file_path)}:i",
         "-v"
-      ]
+      ] ++ attempts_args(Keyword.get(opts, :attempts))
   end
+
+  defp attempts_args(nil), do: []
+  defp attempts_args(attempts), do: ["-x", "attempts=#{attempts}"]
 
   # avrdude 8.x correctly parses Windows drive-letter paths in -U arguments,
   # so no transformation is needed. The bundled avrdude is always 8.x.
@@ -448,6 +527,11 @@ defmodule Trenino.Firmware.Uploader do
     {"permission denied", :permission_denied},
     {"can't open device", :port_not_found},
     {"cannot open port", :port_not_found},
+    # A run that synced after a retry still logs "not in sync", so a real
+    # verification failure must win over the sync-noise patterns below.
+    # avrdude 6.x: "verification error"; avrdude 8.x: "flash verification mismatch"
+    {"verification error", :verification_failed},
+    {"verification mismatch", :verification_failed},
     {"programmer is not responding", :bootloader_not_responding},
     {"not in sync", :bootloader_not_responding},
     {"cannot get into sync", :bootloader_not_responding},
@@ -465,9 +549,6 @@ defmodule Trenino.Firmware.Uploader do
     # signature = ..." line is printed on every -v run and must not match.
     {"invalid device signature", :wrong_board_type},
     {"expected signature for", :wrong_board_type},
-    # avrdude 6.x: "verification error"; avrdude 8.x: "flash verification mismatch"
-    {"verification error", :verification_failed},
-    {"verification mismatch", :verification_failed},
     # Appended by AvrdudeRunner when avrdude hangs. A bare "timeout" would also
     # match the "Timeout : 200" row of the part table older avrdude builds print.
     {"[timeout:", :timeout},

@@ -92,6 +92,17 @@ defmodule TreninoWeb.ConfigurationListLiveTest do
          "button[phx-click='nav_retry_simulator']"},
         {%ConnectionState{status: :error, last_error: :timeout}, "Failed", "did not respond",
          "button[phx-click='nav_retry_simulator']"},
+        {%ConnectionState{
+           status: :error,
+           last_error: :timeout,
+           retry_attempt: 1,
+           next_retry_at: DateTime.utc_now()
+         }, "Reconnecting", "keeps retrying", "button[phx-click='nav_retry_simulator']"},
+        {%ConnectionState{
+           status: :error,
+           last_error: :invalid_key,
+           next_retry_at: DateTime.utc_now()
+         }, "Failed", "API key was rejected", "a[href='/settings/simulators/tsw']"},
         {%ConnectionState{status: :error, last_error: :invalid_key}, "Failed",
          "API key was rejected", "a[href='/settings/simulators/tsw']"}
       ]

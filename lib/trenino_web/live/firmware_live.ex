@@ -79,6 +79,23 @@ defmodule TreninoWeb.FirmwareLive do
     {:noreply, serial_ports_listed(socket)}
   end
 
+  def handle_async({:start_upload, port, origin}, result, socket) do
+    {placeholder, uploads} = Map.pop(socket.assigns.active_uploads, starting_id(port))
+    socket = assign(socket, :active_uploads, uploads)
+
+    case result do
+      {:ok, {:ok, upload_id}} ->
+        if placeholder && placeholder.cancel?, do: Firmware.cancel_upload(upload_id)
+        {:noreply, socket}
+
+      {:ok, {:error, reason}} ->
+        {:noreply, upload_start_failed(socket, port, origin, reason)}
+
+      {:exit, reason} ->
+        {:noreply, upload_start_failed(socket, port, origin, {:exit, reason})}
+    end
+  end
+
   defp serial_ports_listed(socket) do
     socket = assign(socket, :listing_ports, false)
     if socket.assigns.relist_ports, do: refresh_serial_ports(socket), else: socket
@@ -132,6 +149,9 @@ defmodule TreninoWeb.FirmwareLive do
   def handle_info({event, upload_id, port, environment}, socket)
       when event in [:upload_queued, :upload_started] do
     status = if event == :upload_queued, do: :queued, else: :running
+    {placeholder, uploads} = Map.pop(socket.assigns.active_uploads, starting_id(port))
+    socket = assign(socket, :active_uploads, uploads)
+    if placeholder && placeholder.cancel?, do: Firmware.cancel_upload(upload_id)
 
     entry = %{
       port: port,
@@ -141,6 +161,7 @@ defmodule TreninoWeb.FirmwareLive do
       # The port is already :uploading when the start event arrives.
       device:
         get_in(socket.assigns.active_uploads, [upload_id, :device]) ||
+          (placeholder && placeholder.device) ||
           captured_device(socket.assigns.nav_devices, port),
       status: status,
       percent: 0,
@@ -329,10 +350,10 @@ defmodule TreninoWeb.FirmwareLive do
     environment = socket.assigns.selected_environment
     release = socket.assigns.selected_release
 
-    case start_device_upload(release, port, environment) do
-      {:ok, _upload_id} -> {:noreply, assign(socket, :upload_error, nil)}
-      {:error, reason} -> {:noreply, assign(socket, :upload_error, start_error_message(reason))}
-    end
+    {:noreply,
+     socket
+     |> assign(:upload_error, nil)
+     |> start_device_upload(release, port, environment, :modal)}
   end
 
   # One device from the device list. A known board updates right away; an
@@ -383,21 +404,15 @@ defmodule TreninoWeb.FirmwareLive do
 
   @impl true
   def handle_event("cancel_upload", %{"upload-id" => upload_id}, socket) do
-    if Map.has_key?(socket.assigns.active_uploads, upload_id) do
-      Firmware.cancel_upload(upload_id)
-    end
-
-    {:noreply, socket}
+    {:noreply, cancel_upload(socket, upload_id)}
   end
 
   @impl true
   def handle_event("cancel_upload", _, socket) do
     case upload_for_port(socket.assigns.active_uploads, socket.assigns.selected_port) do
-      {upload_id, _entry} -> Firmware.cancel_upload(upload_id)
-      nil -> :ok
+      {upload_id, _entry} -> {:noreply, cancel_upload(socket, upload_id)}
+      nil -> {:noreply, socket}
     end
-
-    {:noreply, socket}
   end
 
   @impl true
@@ -417,25 +432,82 @@ defmodule TreninoWeb.FirmwareLive do
   end
 
   defp start_device_update(socket, release, %DeviceUpdate{} = plan) do
-    case start_device_upload(release, plan.port, plan.board) do
-      {:ok, _upload_id} ->
-        socket
+    start_device_upload(socket, release, plan.port, plan.board, :device)
+  end
 
-      {:error, reason} ->
-        put_device_error(socket, plan.port, start_error_message(reason))
+  # Downloading the firmware and handing the port to the upload manager can
+  # each take seconds, so they run in a task while the port shows a starting
+  # placeholder. `origin` says where a failure to start is shown: in the
+  # upload modal or on the device's row.
+  defp start_device_upload(socket, release, port, environment, origin) do
+    with :ok <- check_compatible(release),
+         :ok <- check_not_uploading(socket.assigns.active_uploads, port),
+         {:ok, file} <- find_firmware_file(release, environment) do
+      placeholder = %{
+        port: port,
+        environment: environment,
+        device: captured_device(socket.assigns.nav_devices, port),
+        status: :running,
+        percent: 0,
+        message:
+          if(FirmwareFile.downloaded?(file),
+            do: "Preparing update...",
+            else: "Downloading firmware..."
+          ),
+        starting: true,
+        cancel?: false
+      }
+
+      socket
+      |> update(:active_uploads, &Map.put(&1, starting_id(port), placeholder))
+      |> start_async({:start_upload, port, origin}, fn ->
+        download_and_start(file, port, environment)
+      end)
+    else
+      {:error, reason} -> upload_start_failed(socket, port, origin, reason)
     end
   end
 
-  defp start_device_upload(release, port, environment) do
-    with :ok <- check_compatible(release),
-         {:ok, file} <- find_or_download_file(release, environment),
-         {:ok, upload_id} <- Firmware.start_upload(port, environment, file.id) do
-      {:ok, upload_id}
-    else
-      {:error, reason} = error ->
-        log_upload_start_failure(reason)
-        error
+  defp download_and_start(file, port, environment) do
+    with {:ok, file} <- ensure_file_downloaded(file) do
+      Firmware.start_upload(port, environment, file.id)
     end
+  end
+
+  defp upload_start_failed(socket, port, origin, reason) do
+    log_upload_start_failure(reason)
+    message = start_error_message(reason)
+
+    case origin do
+      :modal -> assign(socket, :upload_error, message)
+      :device -> put_device_error(socket, port, message)
+    end
+  end
+
+  # A placeholder has no upload in the manager yet: remember the request and
+  # cancel the upload as soon as it starts.
+  defp cancel_upload(socket, upload_id) do
+    case Map.get(socket.assigns.active_uploads, upload_id) do
+      nil ->
+        socket
+
+      %{starting: true} = entry ->
+        update(
+          socket,
+          :active_uploads,
+          &Map.put(&1, upload_id, %{entry | cancel?: true, message: "Cancelling..."})
+        )
+
+      _entry ->
+        Firmware.cancel_upload(upload_id)
+        socket
+    end
+  end
+
+  defp starting_id(port), do: "starting:" <> port
+
+  defp check_not_uploading(uploads, port) do
+    if upload_for_port(uploads, port), do: {:error, :upload_in_progress}, else: :ok
   end
 
   defp start_error_message(:incompatible),
@@ -608,12 +680,10 @@ defmodule TreninoWeb.FirmwareLive do
     if Compatibility.compatible?(release), do: :ok, else: {:error, :incompatible}
   end
 
-  defp find_or_download_file(release, environment) do
-    file = Enum.find(release.firmware_files, fn file -> file.environment == environment end)
-
-    case file do
+  defp find_firmware_file(release, environment) do
+    case Enum.find(release.firmware_files, &(&1.environment == environment)) do
       nil -> {:error, :no_firmware_for_environment}
-      file -> ensure_file_downloaded(%{file | firmware_release: release})
+      file -> {:ok, %{file | firmware_release: release}}
     end
   end
 
@@ -875,9 +945,16 @@ defmodule TreninoWeb.FirmwareLive do
         </div>
       </div>
       <div :if={@upload} class="mt-3">
-        <p class="text-xs" role="status" aria-live="polite">{elem(@upload, 1).message}</p>
+        <p class="text-xs flex items-center gap-1.5" role="status" aria-live="polite">
+          <.icon
+            :if={elem(@upload, 1).status == :running}
+            name="hero-arrow-path-mini"
+            class="w-4 h-4 shrink-0 motion-safe:animate-spin"
+          />
+          {elem(@upload, 1).message}
+        </p>
         <progress
-          :if={elem(@upload, 1).status == :running}
+          :if={elem(@upload, 1).status == :running and elem(@upload, 1).percent > 0}
           class="progress progress-primary w-full mt-1"
           value={elem(@upload, 1).percent}
           max="100"
@@ -1216,13 +1293,21 @@ defmodule TreninoWeb.FirmwareLive do
         <div :if={@uploading} class="mt-4 space-y-4">
           <div class="text-center py-4">
             <.icon name="hero-cpu-chip" class="w-12 h-12 mx-auto" />
-            <p class="mt-2 text-sm" role="status" aria-live="polite">
+            <p
+              class="mt-2 text-sm flex items-center justify-center gap-2"
+              role="status"
+              aria-live="polite"
+            >
+              <.icon
+                name="hero-arrow-path-mini"
+                class="w-4 h-4 shrink-0 motion-safe:animate-spin"
+              />
               {(@progress && @progress.message) || "Uploading..."}
             </p>
           </div>
 
           <progress
-            :if={@progress}
+            :if={@progress && @progress.percent > 0}
             class="progress progress-primary w-full"
             value={@progress.percent}
             max="100"

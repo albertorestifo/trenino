@@ -176,6 +176,26 @@ defmodule Trenino.Simulator.WatcherTest do
       :ok = Watcher.watch(["A"])
       assert_receive {:simulator_values, %{"A" => 3}}, 1000
     end
+
+    test "a failed poll asks the connection for a health check" do
+      owner = self()
+      Mimic.stub(Simulator.Connection, :check_now, fn -> send(owner, :check_now) end)
+      Mimic.stub(Simulator, :read, fn _paths -> {:error, :timeout} end)
+
+      watcher_with(tsw_connected())
+      :ok = Watcher.watch(["A"])
+      assert_receive :check_now, 1000
+    end
+
+    test "a crashed poll asks the connection for a health check" do
+      owner = self()
+      Mimic.stub(Simulator.Connection, :check_now, fn -> send(owner, :check_now) end)
+      Mimic.stub(Simulator, :read, fn _paths -> exit(:boom) end)
+
+      watcher_with(tsw_connected())
+      :ok = Watcher.watch(["A"])
+      assert_receive :check_now, 1000
+    end
   end
 
   describe "push backends" do

@@ -89,6 +89,23 @@ defmodule Trenino.AvrdudeFixtures do
     """
   end
 
+  @doc """
+  The chunks a real avrdude 8.1 writes through a pipe for a successful flash:
+  a bare `Writing | ` header, one chunk per `#` (one per 2%), the tail, then the
+  verify pass, which is labelled `Reading`.
+  """
+  def avrdude8_piped_chunks do
+    bar = List.duplicate("#", 50)
+
+    ["Device signature = 1E 95 0F (ATmega328P)\n", "Writing 8192 bytes to flash\n"] ++
+      ["Writing | "] ++
+      bar ++
+      [" | 100% 0.00s\n"] ++
+      ["Reading | "] ++
+      bar ++
+      [" | 100% 0.00s\n", "8192 bytes of flash verified\n", "\nAvrdude done.  Thank you.\n"]
+  end
+
   # avrdude 8.1 transcripts as produced by the bundled Windows build with -v.
   # Every 8.x run starts with the version and copyright banner and prints the
   # configuration file paths, which include the user's home directory.

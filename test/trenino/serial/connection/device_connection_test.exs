@@ -421,13 +421,42 @@ defmodule Trenino.Serial.Connection.DeviceConnectionTest do
       %{SerialTestHelpers.build_failed_connection(failed_at: failed_at) | failures: failures}
     end
 
-    test "doubles with each consecutive failure up to one minute" do
-      assert Enum.map(1..7, &DeviceConnection.retry_backoff_ms(failed(&1))) ==
-               [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]
+    defp failed_with(failures, error_type) do
+      %{failed(failures) | error_type: error_type}
     end
 
-    test "stays capped for a port that has failed many times" do
-      assert DeviceConnection.retry_backoff_ms(failed(10_000)) == 60_000
+    test "transient failures retry quickly, capped at 30 seconds" do
+      for error_type <- [nil, :ebusy, :enoent, :eio, :port_timed_out] do
+        assert Enum.map(1..7, &DeviceConnection.retry_backoff_ms(failed_with(&1, error_type))) ==
+                 [1_000, 2_000, 5_000, 10_000, 30_000, 30_000, 30_000]
+      end
+
+      assert DeviceConnection.retry_backoff_ms(failed_with(10_000, :eio)) == 30_000
+    end
+
+    test "no_valid_response keeps the long backoff so the board is not reset repeatedly" do
+      assert Enum.map(
+               1..7,
+               &DeviceConnection.retry_backoff_ms(failed_with(&1, :no_valid_response))
+             ) ==
+               [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]
+
+      assert DeviceConnection.retry_backoff_ms(failed_with(10_000, :no_valid_response)) == 60_000
+    end
+
+    test "any failure during the handshake keeps the long backoff, since the open reset the board" do
+      fail_from = fn status, reason ->
+        %{DeviceConnection.new("COM1", self()) | status: status}
+        |> DeviceConnection.set_error_reason(reason)
+        |> DeviceConnection.mark_disconnecting()
+        |> DeviceConnection.mark_failed()
+      end
+
+      assert DeviceConnection.retry_backoff_ms(fail_from.(:discovering, :eio)) == 5_000
+      assert DeviceConnection.retry_backoff_ms(fail_from.(:discovering, {:exit, :x})) == 5_000
+      # The open itself failed, or a connected board was lost: retry quickly.
+      assert DeviceConnection.retry_backoff_ms(fail_from.(:connecting, :ebusy)) == 1_000
+      assert DeviceConnection.retry_backoff_ms(fail_from.(:connected, :eio)) == 1_000
     end
 
     test "mark_failed counts consecutive failures" do
@@ -459,13 +488,21 @@ defmodule Trenino.Serial.Connection.DeviceConnectionTest do
       assert conn.failures == 0
     end
 
-    test "should_retry?/1 retries a first failure after 5 seconds" do
+    test "should_retry?/1 retries a transient first failure after 1 second" do
       now = System.monotonic_time(:millisecond)
 
-      refute DeviceConnection.should_retry?(failed(1, now - 4_000))
-      assert DeviceConnection.should_retry?(failed(1, now - 5_000))
-      refute DeviceConnection.should_retry?(failed(3, now - 15_000))
-      assert DeviceConnection.should_retry?(failed(3, now - 20_000))
+      refute DeviceConnection.should_retry?(failed(1, now - 500))
+      assert DeviceConnection.should_retry?(failed(1, now - 1_000))
+      refute DeviceConnection.should_retry?(failed(3, now - 4_000))
+      assert DeviceConnection.should_retry?(failed(3, now - 5_000))
+    end
+
+    test "should_retry?/1 waits 5 seconds after a first no_valid_response" do
+      now = System.monotonic_time(:millisecond)
+      conn = failed_with(1, :no_valid_response)
+
+      refute DeviceConnection.should_retry?(%{conn | failed_at: now - 4_000})
+      assert DeviceConnection.should_retry?(%{conn | failed_at: now - 5_000})
     end
   end
 end

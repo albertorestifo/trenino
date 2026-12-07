@@ -9,8 +9,12 @@ defmodule Trenino.Simulator.Connection do
   disconnect, reconfiguration and reconnects.
 
   Handles:
-  - Periodic health checks (every 30s when connected)
-  - Connection retry logic (every 30s on failure)
+  - Periodic health checks (every 5s when connected, run off the GenServer;
+    3 consecutive failures, re-checked every 2s, mark the connection lost)
+  - Reconnect with backoff on failure (2s, 4s, 8s, then every 15s; a manual
+    retry or a success starts over)
+  - `check_now/0`, which `Trenino.Simulator.Watcher` casts when polling fails,
+    to run a health check right away
   - PubSub broadcasts for state changes
   """
 
@@ -22,10 +26,12 @@ defmodule Trenino.Simulator.Connection do
   alias Trenino.Simulator.Client
   alias Trenino.Simulator.ConnectionState
 
-  @health_check_interval_ms 30_000
+  @health_check_interval_ms 5_000
   @fast_health_check_interval_ms 2_000
   @max_health_failures 3
-  @retry_interval_ms 30_000
+  @retry_backoff_ms [2_000, 4_000, 8_000, 15_000]
+  # A check_now/0 nudge is ignored if the last health check ran this recently.
+  @nudge_min_gap_ms 1_000
   @pubsub_topic "simulator:connection"
 
   @default_backends %{tsw: Backend.TSW, simrail: Backend.SimRail}
@@ -37,10 +43,23 @@ defmodule Trenino.Simulator.Connection do
 
     @type t :: %__MODULE__{
             connection: ConnectionState.t(),
-            check_ref: reference() | nil
+            check_ref: reference() | nil,
+            health_task_ref: reference() | nil,
+            health_timer: reference() | nil,
+            retry_timer: reference() | nil,
+            retry_attempt: non_neg_integer(),
+            failure_logged?: boolean(),
+            last_health_at: integer() | nil
           }
 
-    defstruct connection: ConnectionState.new(), check_ref: nil
+    defstruct connection: ConnectionState.new(),
+              check_ref: nil,
+              health_task_ref: nil,
+              health_timer: nil,
+              retry_timer: nil,
+              retry_attempt: 0,
+              failure_logged?: false,
+              last_health_at: nil
   end
 
   def start_link(_opts) do
@@ -56,7 +75,11 @@ defmodule Trenino.Simulator.Connection do
   @spec get_status() :: ConnectionState.t()
   def get_status do
     if Process.whereis(__MODULE__) do
-      GenServer.call(__MODULE__, :get_status)
+      try do
+        GenServer.call(__MODULE__, :get_status)
+      catch
+        :exit, _ -> ConnectionState.new()
+      end
     else
       ConnectionState.new()
     end
@@ -84,6 +107,29 @@ defmodule Trenino.Simulator.Connection do
     end
 
     :ok
+  end
+
+  @doc """
+  Ask for a health check right away, e.g. because polling the simulator failed.
+
+  Debounced: ignored while a check is in flight, after a check that just
+  ran, or while a failure streak is already being re-checked. No-op if the
+  GenServer is not running.
+  """
+  @spec check_now() :: :ok
+  def check_now do
+    if Process.whereis(__MODULE__) do
+      GenServer.cast(__MODULE__, :check_now)
+    end
+
+    :ok
+  end
+
+  @doc false
+  @spec retry_delay_ms(pos_integer()) :: pos_integer()
+  def retry_delay_ms(attempt) when attempt >= 1 do
+    backoff = Application.get_env(:trenino, :simulator_retry_backoff_ms, @retry_backoff_ms)
+    Enum.at(backoff, attempt - 1) || List.last(backoff)
   end
 
   @doc """
@@ -141,9 +187,16 @@ defmodule Trenino.Simulator.Connection do
     {:reply, connection, state}
   end
 
+  # A manual retry starts a new failure streak.
   @impl true
   def handle_cast(:connect, %State{} = state) do
+    state = %{state | retry_attempt: 0, failure_logged?: false}
     {:noreply, state |> attempt_connection() |> broadcast()}
+  end
+
+  @impl true
+  def handle_cast(:check_now, %State{} = state) do
+    {:noreply, maybe_nudge(state)}
   end
 
   @impl true
@@ -166,38 +219,32 @@ defmodule Trenino.Simulator.Connection do
   end
 
   @impl true
-  def handle_info(:health_check, %State{connection: %ConnectionState{status: :connected}} = state) do
-    new_state = perform_health_check(state)
-
-    case new_state.connection do
-      %ConnectionState{status: :connected, health_failures: 0} ->
-        # Healthy — resume normal interval
-        schedule_health_check()
-        {:noreply, new_state}
-
-      %ConnectionState{status: :connected, health_failures: failures}
-      when failures < @max_health_failures ->
-        # Transient failure — fast retry, no broadcast
-        schedule_fast_health_check()
-        {:noreply, new_state}
-
-      _ ->
-        # Status changed to :error (permanent error or max failures exceeded)
-        schedule_retry()
-        {:noreply, broadcast(new_state)}
-    end
+  def handle_info(
+        :health_check,
+        %State{connection: %ConnectionState{status: :connected}, health_task_ref: nil} = state
+      ) do
+    {:noreply, start_health_check(%{state | health_timer: nil})}
   end
 
+  # Not connected (retry handles that) or a check is already in flight.
   @impl true
-  def handle_info(:health_check, %State{} = state) do
-    # Not connected, skip health check but keep scheduling
-    schedule_health_check()
-    {:noreply, state}
-  end
+  def handle_info(:health_check, %State{} = state), do: {:noreply, state}
 
   @impl true
-  def handle_info(:retry, %State{} = state) do
-    {:noreply, state |> attempt_connection() |> broadcast()}
+  def handle_info(:retry, %State{connection: %ConnectionState{status: :error}} = state) do
+    {:noreply, %{state | retry_timer: nil} |> attempt_connection() |> broadcast()}
+  end
+
+  # A retry timer that fired just before it was cancelled.
+  @impl true
+  def handle_info(:retry, %State{} = state), do: {:noreply, state}
+
+  # Result of the current health check
+  @impl true
+  def handle_info({ref, result}, %State{health_task_ref: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | health_task_ref: nil, last_health_at: now_ms()}
+    {:noreply, state |> handle_health_result(result) |> after_health_check()}
   end
 
   # Result of the current connection check
@@ -217,17 +264,28 @@ defmodule Trenino.Simulator.Connection do
     {:noreply, state}
   end
 
+  # The current health check crashed: counts as a failed check.
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %State{health_task_ref: ref} = state) do
+    Logger.warning("Health check task crashed: #{inspect(reason)}")
+    state = %{state | health_task_ref: nil, last_health_at: now_ms()}
+
+    {:noreply,
+     state |> handle_health_result({:error, {:crashed, reason}}) |> after_health_check()}
+  end
+
   # The current connection check crashed
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, reason}, %State{check_ref: ref} = state) do
     Logger.warning("Connection task crashed: #{inspect(reason)}")
-    schedule_retry()
 
-    new_state = %{
-      state
-      | check_ref: nil,
-        connection: ConnectionState.mark_error(state.connection, :connection_failed)
-    }
+    new_state =
+      %{
+        state
+        | check_ref: nil,
+          connection: ConnectionState.mark_error(state.connection, :connection_failed)
+      }
+      |> schedule_retry()
 
     {:noreply, broadcast(new_state)}
   end
@@ -242,30 +300,33 @@ defmodule Trenino.Simulator.Connection do
   defp handle_connection_result(%State{connection: connection} = state, {:ok, info})
        when is_map(info) do
     Logger.info("Successfully connected to #{simulator_name(connection.backend)}")
-    schedule_health_check()
-    %{state | connection: ConnectionState.mark_connected(connection, info)}
+
+    %{
+      state
+      | connection: ConnectionState.mark_connected(connection, info),
+        retry_attempt: 0,
+        failure_logged?: false
+    }
+    |> cancel_retry()
+    |> schedule_health_check(@health_check_interval_ms)
   end
 
   defp handle_connection_result(%State{connection: connection} = state, {:error, reason}) do
     name = simulator_name(connection.backend)
-    schedule_retry()
+    error = error_reason(reason)
 
-    case error_reason(reason) do
-      :invalid_key ->
-        Logger.warning("Failed to connect to #{name}: invalid API key")
-        %{state | connection: ConnectionState.mark_error(connection, :invalid_key)}
+    detail = if error == :invalid_key, do: "invalid API key", else: inspect(reason)
+    state = log_failure(state, "Failed to connect to #{name}: #{detail}")
 
-      error ->
-        Logger.warning("Failed to connect to #{name}: #{inspect(reason)}")
-        %{state | connection: ConnectionState.mark_error(connection, error)}
-    end
+    %{state | connection: ConnectionState.mark_error(connection, error)}
+    |> schedule_retry()
   end
 
   defp handle_connection_result(%State{} = state, other),
     do: handle_connection_result(state, {:error, {:unexpected_result, other}})
 
   defp attempt_connection(%State{} = state) do
-    state = release_handle(state)
+    state = state |> cancel_retry() |> cancel_health_timer() |> release_handle()
     simulator = Settings.simulator()
     backend = backend_for(simulator)
 
@@ -277,10 +338,16 @@ defmodule Trenino.Simulator.Connection do
         %{state | connection: ConnectionState.mark_needs_config(state.connection)}
 
       {:error, reason} ->
-        Logger.warning("Failed to connect to #{simulator_name(backend)}: #{inspect(reason)}")
-        schedule_retry()
+        state =
+          log_failure(
+            state,
+            "Failed to connect to #{simulator_name(backend)}: #{inspect(reason)}"
+          )
+
         connecting = ConnectionState.mark_connecting(state.connection, backend, nil)
+
         %{state | connection: ConnectionState.mark_error(connecting, :connection_failed)}
+        |> schedule_retry()
     end
   end
 
@@ -304,7 +371,9 @@ defmodule Trenino.Simulator.Connection do
     # Check asynchronously so the GenServer doesn't block. The result is
     # handled in handle_info({ref, result}, ...).
     task =
-      Task.Supervisor.async_nolink(Trenino.TaskSupervisor, fn -> backend.check(handle) end)
+      Task.Supervisor.async_nolink(Trenino.TaskSupervisor, fn ->
+        backend.check(connect_check_handle(backend, handle))
+      end)
 
     %{
       state
@@ -313,36 +382,118 @@ defmodule Trenino.Simulator.Connection do
     }
   end
 
-  defp perform_health_check(%State{connection: %ConnectionState{client: nil}} = state) do
-    %{state | connection: ConnectionState.mark_error(state.connection, :no_client)}
+  # Starts a health check off the GenServer, so `get_status/0` never waits
+  # on HTTP. A connection without a handle fails the check at once.
+  defp start_health_check(%State{connection: %ConnectionState{client: nil}} = state) do
+    state |> handle_health_result({:error, :no_client}) |> after_health_check()
   end
 
-  defp perform_health_check(%State{connection: connection} = state) do
+  defp start_health_check(%State{connection: connection} = state) do
     %ConnectionState{backend: backend, client: handle} = connection
 
+    task =
+      Task.Supervisor.async_nolink(Trenino.TaskSupervisor, fn ->
+        backend.check(health_check_handle(backend, handle))
+      end)
+
+    %{state | health_task_ref: task.ref}
+  end
+
+  # Applies a health check result to a connection that is still connected.
+  defp handle_health_result(
+         %State{connection: %ConnectionState{status: :connected} = connection} = state,
+         result
+       ) do
     new_connection =
-      case backend.check(health_check_handle(backend, handle)) do
-        {:ok, info} ->
+      case result do
+        {:ok, info} when is_map(info) ->
           ConnectionState.mark_connected(connection, info)
+
+        {:error, :no_client} ->
+          ConnectionState.mark_error(connection, :no_client)
 
         {:error, reason} ->
           case error_reason(reason) do
             :invalid_key ->
-              # Permanent error — immediately broadcast
+              # Permanent error: announced immediately
               Logger.warning("Health check failed: invalid API key")
               ConnectionState.mark_error(connection, :invalid_key)
 
             _ ->
               handle_transient_health_failure(connection, reason)
           end
+
+        other ->
+          handle_transient_health_failure(connection, {:unexpected_result, other})
       end
 
     %{state | connection: new_connection}
   end
 
+  defp handle_health_result(%State{} = state, _result), do: state
+
+  # Decides what follows a health check: keep checking, check again quickly
+  # (transient failure, nothing broadcast) or give up and reconnect.
+  defp after_health_check(%State{connection: connection} = state) do
+    case connection do
+      %ConnectionState{status: :connected, health_failures: 0} ->
+        state
+        |> cancel_retry()
+        |> schedule_health_check(@health_check_interval_ms)
+
+      %ConnectionState{status: :connected, health_failures: failures}
+      when failures < @max_health_failures ->
+        schedule_health_check(state, @fast_health_check_interval_ms)
+
+      %ConnectionState{} ->
+        # Status changed to :error (permanent error or max failures exceeded)
+        state |> cancel_health_timer() |> schedule_retry() |> broadcast()
+    end
+  end
+
+  # Run a health check now for a poll failure reported by the Watcher.
+  defp maybe_nudge(
+         %State{
+           connection: %ConnectionState{status: :connected, health_failures: 0},
+           health_task_ref: nil
+         } = state
+       ) do
+    if recently_checked?(state) do
+      state
+    else
+      state |> cancel_health_timer() |> start_health_check()
+    end
+  end
+
+  defp maybe_nudge(%State{} = state), do: state
+
+  defp recently_checked?(%State{last_health_at: nil}), do: false
+
+  defp recently_checked?(%State{last_health_at: at}),
+    do: now_ms() - at < @nudge_min_gap_ms
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
+
+  # Logs the first failure of a streak as a warning, the rest as debug.
+  defp log_failure(%State{failure_logged?: true} = state, message) do
+    Logger.debug(message)
+    state
+  end
+
+  defp log_failure(%State{} = state, message) do
+    Logger.warning(message)
+    %{state | failure_logged?: true}
+  end
+
   # TSW health checks use short timeouts so a hung game is noticed quickly.
   defp health_check_handle(Backend.TSW, %Client{} = client), do: Client.with_fast_timeouts(client)
   defp health_check_handle(_backend, handle), do: handle
+
+  # Connection attempts give up on a hung game sooner than the full client.
+  defp connect_check_handle(Backend.TSW, %Client{} = client),
+    do: Client.with_connect_timeouts(client)
+
+  defp connect_check_handle(_backend, handle), do: handle
 
   defp handle_transient_health_failure(%ConnectionState{} = connection, reason) do
     new_connection = ConnectionState.record_health_failure(connection, :connection_failed)
@@ -371,13 +522,19 @@ defmodule Trenino.Simulator.Connection do
 
   # Disconnects the handle and marks the connection disconnected.
   defp release(%State{} = state) do
-    state = release_handle(state)
-    %{state | connection: ConnectionState.mark_disconnected(state.connection)}
+    state = state |> cancel_retry() |> cancel_health_timer() |> release_handle()
+
+    %{
+      state
+      | connection: ConnectionState.mark_disconnected(state.connection),
+        retry_attempt: 0,
+        failure_logged?: false
+    }
   end
 
   # Releases the backend handle, if any, and forgets the pending check.
   defp release_handle(%State{connection: %ConnectionState{client: nil}} = state),
-    do: %{state | check_ref: nil}
+    do: %{state | check_ref: nil, health_task_ref: nil}
 
   defp release_handle(%State{connection: connection} = state) do
     %ConnectionState{backend: backend, client: handle} = connection
@@ -388,7 +545,7 @@ defmodule Trenino.Simulator.Connection do
       error -> Logger.warning("Disconnecting the simulator failed: #{inspect(error)}")
     end
 
-    %{state | check_ref: nil, connection: %{connection | client: nil}}
+    %{state | check_ref: nil, health_task_ref: nil, connection: %{connection | client: nil}}
   end
 
   defp simulator_name(backend) do
@@ -402,16 +559,38 @@ defmodule Trenino.Simulator.Connection do
     Process.send_after(self(), :connect, delay_ms)
   end
 
-  defp schedule_health_check do
-    Process.send_after(self(), :health_check, @health_check_interval_ms)
+  # One health timer and one retry timer at most: scheduling replaces it.
+  defp schedule_health_check(%State{} = state, delay_ms) do
+    state = cancel_health_timer(state)
+    %{state | health_timer: Process.send_after(self(), :health_check, delay_ms)}
   end
 
-  defp schedule_fast_health_check do
-    Process.send_after(self(), :health_check, @fast_health_check_interval_ms)
+  defp schedule_retry(%State{} = state) do
+    state = cancel_retry(state)
+    attempt = state.retry_attempt + 1
+    delay = retry_delay_ms(attempt)
+    at = DateTime.add(DateTime.utc_now(), delay, :millisecond)
+
+    %{
+      state
+      | retry_attempt: attempt,
+        retry_timer: Process.send_after(self(), :retry, delay),
+        connection: ConnectionState.mark_retry_scheduled(state.connection, attempt, at)
+    }
   end
 
-  defp schedule_retry do
-    Process.send_after(self(), :retry, @retry_interval_ms)
+  defp cancel_health_timer(%State{health_timer: nil} = state), do: state
+
+  defp cancel_health_timer(%State{health_timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | health_timer: nil}
+  end
+
+  defp cancel_retry(%State{retry_timer: nil} = state), do: state
+
+  defp cancel_retry(%State{retry_timer: timer} = state) do
+    Process.cancel_timer(timer)
+    %{state | retry_timer: nil}
   end
 
   defp broadcast(%State{connection: connection} = state) do

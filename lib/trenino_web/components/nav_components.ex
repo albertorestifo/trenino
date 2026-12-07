@@ -657,6 +657,15 @@ defmodule TreninoWeb.NavComponents do
       {:error, :invalid_key} ->
         %{kind: :error, label: "Failed", hint: rejected_hint(simulator), action: :settings}
 
+      # The connection retries on its own with backoff; say so rather than "Failed".
+      {:error, _} when is_struct(simulator_status.next_retry_at, DateTime) ->
+        %{
+          kind: :warn,
+          label: "Reconnecting",
+          hint: reconnecting_hint(simulator),
+          action: :retry
+        }
+
       {:error, _} ->
         %{kind: :error, label: "Failed", hint: no_response_hint(simulator), action: :retry}
 
@@ -691,4 +700,11 @@ defmodule TreninoWeb.NavComponents do
     do: "SimRail did not respond. Start it with the TreninoBridge mod, then retry."
 
   defp no_response_hint(_tsw), do: "Train Sim World did not respond. Start the game, then retry."
+
+  defp reconnecting_hint(:simrail),
+    do:
+      "SimRail is not responding. Trenino keeps retrying; make sure the TreninoBridge mod is running."
+
+  defp reconnecting_hint(_tsw),
+    do: "Train Sim World is not responding. Trenino keeps retrying until the game is back."
 end

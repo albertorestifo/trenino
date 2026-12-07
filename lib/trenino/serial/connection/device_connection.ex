@@ -27,6 +27,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
           port: String.t(),
           status: status(),
           pid: pid() | nil,
+          attempt: reference() | nil,
           failed_at: integer() | nil,
           device_config_id: integer() | nil,
           device_version: String.t() | nil,
@@ -36,6 +37,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
           upload_token: String.t() | nil,
           error_reason: String.t() | nil,
           error_type: atom() | nil,
+          failed_from: atom() | nil,
           failures: non_neg_integer()
         }
 
@@ -44,6 +46,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     :port,
     :status,
     :pid,
+    :attempt,
     :device_config_id,
     :device_version,
     :usb_ids,
@@ -53,19 +56,32 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     :upload_token,
     :error_reason,
     :error_type,
+    :failed_from,
     failures: 0
   ]
 
-  # Retry delay after the first failure; doubles with each consecutive
-  # failure up to the cap, so a port without Trenino firmware is not reset
-  # by a reconnect attempt every few seconds.
-  @base_retry_backoff_ms 5_000
-  @max_retry_backoff_ms 60_000
+  # Retry backoff depends on why the port failed. Opening a port toggles DTR,
+  # which resets most Arduino boards, so how fast we may retry depends on
+  # whether the open could have hurt anything:
+  #
+  #   * Transient errors: the port could not be opened (:ebusy/:enoent/:eio,
+  #     typically unplugged or still settling), or a connected board was lost.
+  #     A short backoff (1s, 2s, 5s, 10s, then every 30s) gets a replugged
+  #     board connected quickly.
+  #   * Failures after the port opened but before the handshake finished
+  #     (`:no_valid_response`, or any error while `:discovering`): the open
+  #     already reset the board, and every retry would reset it again, so a
+  #     blank board or a third-party serial device would be reset over and
+  #     over. These keep the long backoff (5s, 10s, 20s, 40s, then every 60s).
+  @transient_backoff_ms [1_000, 2_000, 5_000, 10_000]
+  @max_transient_backoff_ms 30_000
+  @base_no_response_backoff_ms 5_000
+  @max_no_response_backoff_ms 60_000
 
   @doc "Create a new connection in :connecting state"
   @spec new(String.t(), pid()) :: t()
   def new(port, pid) do
-    %__MODULE__{port: port, status: :connecting, pid: pid}
+    %__MODULE__{port: port, status: :connecting, pid: pid, attempt: make_ref()}
   end
 
   @doc """
@@ -129,8 +145,8 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     conn
   end
 
-  def mark_disconnecting(%__MODULE__{} = conn) do
-    %__MODULE__{conn | status: :disconnecting}
+  def mark_disconnecting(%__MODULE__{status: status} = conn) do
+    %__MODULE__{conn | status: :disconnecting, failed_from: status}
   end
 
   @doc """
@@ -211,17 +227,30 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
 
   @doc """
   Check if a failed port is due for a retry, using a backoff that grows with
-  consecutive failures: 5s, 10s, 20s, 40s, then every 60s.
+  consecutive failures. See `retry_backoff_ms/1` for the schedules.
   """
   @spec should_retry?(t()) :: boolean()
   def should_retry?(%__MODULE__{} = conn), do: should_retry?(conn, retry_backoff_ms(conn))
 
-  @doc "Delay before retrying a failed port, based on its consecutive failures"
+  @doc """
+  Delay before retrying a failed port, based on its consecutive failures and
+  why it failed.
+
+  A port that opened but failed the handshake (`error_type: :no_valid_response`,
+  or any failure while `:discovering`) waits 5s, 10s, 20s, 40s, then 60s, so a
+  board is not reset every few seconds. Any other failure is treated as
+  transient and waits 1s, 2s, 5s, 10s, then 30s.
+  """
   @spec retry_backoff_ms(t()) :: pos_integer()
-  def retry_backoff_ms(%__MODULE__{failures: failures}) do
+  def retry_backoff_ms(%__MODULE__{error_type: type, failed_from: from, failures: failures})
+      when type == :no_valid_response or from == :discovering do
     # Capped so a port that keeps failing never computes a huge power.
     exponent = failures |> Kernel.-(1) |> max(0) |> min(8)
-    min(@base_retry_backoff_ms * Integer.pow(2, exponent), @max_retry_backoff_ms)
+    min(@base_no_response_backoff_ms * Integer.pow(2, exponent), @max_no_response_backoff_ms)
+  end
+
+  def retry_backoff_ms(%__MODULE__{failures: failures}) do
+    Enum.at(@transient_backoff_ms, max(failures - 1, 0), @max_transient_backoff_ms)
   end
 
   @doc "Check if this connection is actively using the port"

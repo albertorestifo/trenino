@@ -21,7 +21,9 @@ defmodule Trenino.Simulator.ConnectionState do
           last_error: error_reason() | nil,
           last_check: DateTime.t() | nil,
           info: map() | nil,
-          health_failures: non_neg_integer()
+          health_failures: non_neg_integer(),
+          retry_attempt: non_neg_integer(),
+          next_retry_at: DateTime.t() | nil
         }
 
   defstruct status: :needs_config,
@@ -30,7 +32,11 @@ defmodule Trenino.Simulator.ConnectionState do
             last_error: nil,
             last_check: nil,
             info: nil,
-            health_failures: 0
+            health_failures: 0,
+            # Failed connection attempts in the current streak, and when the
+            # next automatic attempt runs (nil unless retrying in :error).
+            retry_attempt: 0,
+            next_retry_at: nil
 
   @doc """
   Create a new connection state in needs_config status.
@@ -51,7 +57,14 @@ defmodule Trenino.Simulator.ConnectionState do
   """
   @spec mark_connecting(t(), module(), Backend.handle()) :: t()
   def mark_connecting(%__MODULE__{} = state, backend, handle) when is_atom(backend) do
-    %{state | status: :connecting, backend: backend, client: handle, last_error: nil}
+    %{
+      state
+      | status: :connecting,
+        backend: backend,
+        client: handle,
+        last_error: nil,
+        next_retry_at: nil
+    }
   end
 
   @doc """
@@ -65,7 +78,9 @@ defmodule Trenino.Simulator.ConnectionState do
         last_check: DateTime.utc_now(),
         last_error: nil,
         info: info,
-        health_failures: 0
+        health_failures: 0,
+        retry_attempt: 0,
+        next_retry_at: nil
     }
   end
 
@@ -74,7 +89,16 @@ defmodule Trenino.Simulator.ConnectionState do
   """
   @spec mark_disconnected(t()) :: t()
   def mark_disconnected(%__MODULE__{} = state) do
-    %{state | status: :disconnected, client: nil, last_check: nil, info: nil, health_failures: 0}
+    %{
+      state
+      | status: :disconnected,
+        client: nil,
+        last_check: nil,
+        info: nil,
+        health_failures: 0,
+        retry_attempt: 0,
+        next_retry_at: nil
+    }
   end
 
   @doc """
@@ -89,8 +113,19 @@ defmodule Trenino.Simulator.ConnectionState do
         last_error: nil,
         last_check: nil,
         info: nil,
-        health_failures: 0
+        health_failures: 0,
+        retry_attempt: 0,
+        next_retry_at: nil
     }
+  end
+
+  @doc """
+  Record when the next automatic reconnect attempt runs and which attempt of
+  the failure streak it is.
+  """
+  @spec mark_retry_scheduled(t(), non_neg_integer(), DateTime.t()) :: t()
+  def mark_retry_scheduled(%__MODULE__{} = state, attempt, %DateTime{} = at) do
+    %{state | retry_attempt: attempt, next_retry_at: at}
   end
 
   @doc """

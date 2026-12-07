@@ -28,6 +28,23 @@ defmodule Trenino.Firmware.AvrdudeRunnerTest do
       assert {:ok, "fine\n"} = run_shell("echo fine")
     end
 
+    test "reports progress from a bar written in separate chunks" do
+      test_pid = self()
+
+      # Header, one chunk per '#', tail: like avrdude 8.x through a pipe. The
+      # pauses keep the pieces from being merged into one read.
+      script =
+        "printf 'Writing | '; sleep 0.05; " <>
+          String.duplicate("printf '#'; sleep 0.01; ", 50) <>
+          "printf ' | 100%% 0.00s\\n'"
+
+      assert {:ok, _} =
+               run_shell(script, fn percent, msg -> send(test_pid, {:progress, percent, msg}) end)
+
+      assert_received {:progress, 0, "Writing firmware..."}
+      assert_received {:progress, 70, "Writing firmware (100%)"}
+    end
+
     test "kills the subprocess when the calling process is killed" do
       # The subprocess reports its OS pid, then hangs like a stuck avrdude.
       caller =

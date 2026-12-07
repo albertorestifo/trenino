@@ -22,7 +22,9 @@ defmodule Trenino.Firmware.UploadManager do
   alias Trenino.Serial.Connection
 
   @pubsub_topic "firmware:uploads"
-  @upload_timeout_ms 120_000
+  # Covers the fast baud pass (a few seconds per rate), the full fallback
+  # sequence of sync attempts at each rate, and the flash itself.
+  @upload_timeout_ms 180_000
   # Pause between two touch uploads, so the board flashed first has dropped
   # its bootloader port and re-enumerated before the next touch.
   @touch_gap_ms 2_000
