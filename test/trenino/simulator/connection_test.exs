@@ -51,13 +51,33 @@ defmodule Trenino.Simulator.ConnectionTest do
     end
   end
 
+  # Health checks run off the GenServer: wait until this one's result is applied.
+  defp run_health_check do
+    %{last_health_at: before} = :sys.get_state(Connection)
+    send(Process.whereis(Connection), :health_check)
+    await_health_result(before, 200)
+  end
+
+  defp await_health_result(_before, 0), do: flunk("health check never finished")
+
+  defp await_health_result(before, attempts) do
+    case :sys.get_state(Connection) do
+      %{health_task_ref: nil, last_health_at: at} when at != before ->
+        :ok
+
+      _ ->
+        Process.sleep(5)
+        await_health_result(before, attempts - 1)
+    end
+  end
+
   describe "health check tolerance" do
     test "single transient failure does not change status to error" do
       expect(Req, :request, fn _req, _opts ->
         {:error, %Mint.TransportError{reason: :timeout}}
       end)
 
-      send(Process.whereis(Connection), :health_check)
+      run_health_check()
 
       state = Connection.get_status()
       assert state.status == :connected
@@ -71,10 +91,11 @@ defmodule Trenino.Simulator.ConnectionTest do
 
       # Trigger health checks manually. After each transient failure with
       # health_failures < 3, a fast health check (2s) is scheduled.
-      # We send manually to avoid waiting.
-      send(Process.whereis(Connection), :health_check)
-      send(Process.whereis(Connection), :health_check)
-      send(Process.whereis(Connection), :health_check)
+      # We run them one after another to avoid waiting; a check sent while
+      # another is running is ignored.
+      run_health_check()
+      run_health_check()
+      run_health_check()
 
       assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
     end
@@ -88,7 +109,7 @@ defmodule Trenino.Simulator.ConnectionTest do
          }}
       end)
 
-      send(Process.whereis(Connection), :health_check)
+      run_health_check()
 
       assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
 
@@ -102,7 +123,7 @@ defmodule Trenino.Simulator.ConnectionTest do
         {:error, %Mint.TransportError{reason: :timeout}}
       end)
 
-      send(Process.whereis(Connection), :health_check)
+      run_health_check()
 
       state = Connection.get_status()
       assert state.health_failures == 1
@@ -112,7 +133,7 @@ defmodule Trenino.Simulator.ConnectionTest do
         {:ok, %Req.Response{status: 200, body: %{"commands" => ["info"]}}}
       end)
 
-      send(Process.whereis(Connection), :health_check)
+      run_health_check()
 
       state = Connection.get_status()
       assert state.status == :connected

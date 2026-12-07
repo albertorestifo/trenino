@@ -241,6 +241,11 @@ defmodule Trenino.Train.DetectionTest do
       train: train,
       client: client
     } do
+      # The next grace poll comes 200ms after the slow request ends, as long
+      # as the test grace period: keep the period well clear of it.
+      Application.put_env(:trenino, :detection_grace_period_ms, 2_000)
+      on_exit(fn -> Application.put_env(:trenino, :detection_grace_period_ms, 200) end)
+
       detection_pid = Process.whereis(Detection)
 
       :sys.replace_state(detection_pid, fn _state ->

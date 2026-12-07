@@ -29,7 +29,9 @@ defmodule Trenino.Serial.Connection.ScanTest do
     end
 
     test_pid = self()
-    {:ok, ports} = Agent.start_link(fn -> %{} end)
+    # Supervised, so it outlives the Connection (stopped first) and an
+    # enumerate running at teardown still finds it.
+    ports = start_supervised!({Agent, fn -> %{} end})
 
     # Signals after reading, so a port plugged in once :enumerated arrives is
     # only seen by a later scan.
