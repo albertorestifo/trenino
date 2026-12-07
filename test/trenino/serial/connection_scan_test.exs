@@ -16,17 +16,28 @@ defmodule Trenino.Serial.Connection.ScanTest do
   setup :set_mimic_global
 
   setup do
-    previous = Application.get_env(:trenino, :serial_scan_interval_ms)
-    Application.put_env(:trenino, :serial_scan_interval_ms, 50)
+    # Scan every 50ms, starting 50ms after Connection starts instead of 1s.
+    for key <- [:serial_scan_interval_ms, :serial_initial_scan_delay_ms] do
+      previous = Application.get_env(:trenino, key)
+      Application.put_env(:trenino, key, 50)
 
-    on_exit(fn ->
-      if previous,
-        do: Application.put_env(:trenino, :serial_scan_interval_ms, previous),
-        else: Application.delete_env(:trenino, :serial_scan_interval_ms)
-    end)
+      on_exit(fn ->
+        if previous,
+          do: Application.put_env(:trenino, key, previous),
+          else: Application.delete_env(:trenino, key)
+      end)
+    end
 
+    test_pid = self()
     {:ok, ports} = Agent.start_link(fn -> %{} end)
-    stub(Circuits.UART, :enumerate, fn -> Agent.get(ports, & &1) end)
+
+    # Signals after reading, so a port plugged in once :enumerated arrives is
+    # only seen by a later scan.
+    stub(Circuits.UART, :enumerate, fn ->
+      listed = Agent.get(ports, & &1)
+      send(test_pid, :enumerated)
+      listed
+    end)
 
     fake_uart = spawn(fn -> Process.sleep(:infinity) end)
     on_exit(fn -> Process.exit(fake_uart, :kill) end)
@@ -63,7 +74,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
     end)
 
     # Let the first scan run with no ports, then plug the board in.
-    Process.sleep(1_100)
+    assert_receive :enumerated, 1_000
     plugged_at = System.monotonic_time(:millisecond)
     plug_in(ports, @port)
 
@@ -235,10 +246,10 @@ defmodule Trenino.Serial.Connection.ScanTest do
       # The running sketch on the same board is still connected.
       Agent.update(ports, &Map.put(&1, "COM3", %{vendor_id: 0x2341, product_id: 0x8037}))
 
-      # The first scan runs 1s after Connection starts. Both ports are seen
-      # by the scan that opens COM3, and by the later ones.
+      # Both ports are seen by the scan that opens COM3, and by the later
+      # ones (every 50ms).
       assert_receive {:opened, "COM3"}, 3_000
-      refute_receive {:opened, "COM4"}, 500
+      refute_receive {:opened, "COM4"}, 300
     end
 
     test "opens no new port while an upload runs, and does once it ends", %{ports: ports} do
@@ -246,7 +257,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
 
       # The board re-enumerates under a new port during the upload.
       plug_in(ports, "COM4")
-      refute_receive {:opened, "COM4"}, 500
+      refute_receive {:opened, "COM4"}, 300
 
       assert :ok = Connection.release_upload_access("COM3", token)
       assert_receive {:opened, "COM4"}, 1_000

@@ -85,9 +85,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :connected, client: Client.new("http://test", "key")}}
       )
 
-      # Allow state update
-      Process.sleep(50)
-
       state = Detection.get_state()
       assert state.polling_enabled == true
     end
@@ -102,7 +99,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :connected, client: Client.new("http://test", "key")}}
       )
 
-      Process.sleep(50)
       assert Detection.get_state().polling_enabled == true
 
       # Then disconnect
@@ -111,7 +107,6 @@ defmodule Trenino.Train.DetectionTest do
         {:simulator_status_changed, %ConnectionState{status: :disconnected}}
       )
 
-      Process.sleep(50)
       state = Detection.get_state()
       assert state.polling_enabled == false
     end
@@ -399,8 +394,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :error, last_error: :connection_failed}}
       )
 
-      Process.sleep(50)
-
       # Train should still be active (grace period)
       state = Detection.get_state()
       assert state.active_train != nil
@@ -426,8 +419,6 @@ defmodule Trenino.Train.DetectionTest do
         {:simulator_status_changed,
          %ConnectionState{status: :error, last_error: :connection_failed}}
       )
-
-      Process.sleep(50)
 
       # Grace polls should succeed (Identifier is stubbed to succeed)
       # Wait for a grace poll cycle
@@ -478,7 +469,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :error, last_error: :connection_failed}}
       )
 
-      Process.sleep(50)
       state = Detection.get_state()
       assert state.grace_connection != nil
 
@@ -487,8 +477,6 @@ defmodule Trenino.Train.DetectionTest do
         detection_pid,
         {:simulator_status_changed, %ConnectionState{status: :connected, client: client}}
       )
-
-      Process.sleep(50)
 
       state = Detection.get_state()
       assert state.grace_connection == nil
@@ -512,7 +500,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :error, last_error: :connection_failed}}
       )
 
-      Process.sleep(50)
       state1 = Detection.get_state()
       assert state1.grace_connection != nil
 
@@ -522,7 +509,6 @@ defmodule Trenino.Train.DetectionTest do
         {:simulator_status_changed, %ConnectionState{status: :disconnected}}
       )
 
-      Process.sleep(50)
       state2 = Detection.get_state()
       # Should still be in grace, not re-entered
       assert state2.grace_connection != nil
@@ -562,7 +548,6 @@ defmodule Trenino.Train.DetectionTest do
          %ConnectionState{status: :error, last_error: :connection_failed}}
       )
 
-      Process.sleep(50)
       state = Detection.get_state()
       assert state.grace_connection != nil
 

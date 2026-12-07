@@ -58,7 +58,6 @@ defmodule Trenino.Simulator.ConnectionTest do
       end)
 
       send(Process.whereis(Connection), :health_check)
-      Process.sleep(100)
 
       state = Connection.get_status()
       assert state.status == :connected
@@ -74,9 +73,7 @@ defmodule Trenino.Simulator.ConnectionTest do
       # health_failures < 3, a fast health check (2s) is scheduled.
       # We send manually to avoid waiting.
       send(Process.whereis(Connection), :health_check)
-      Process.sleep(100)
       send(Process.whereis(Connection), :health_check)
-      Process.sleep(100)
       send(Process.whereis(Connection), :health_check)
 
       assert_receive {:simulator_status_changed, %ConnectionState{status: :error}}, 1_000
@@ -106,7 +103,6 @@ defmodule Trenino.Simulator.ConnectionTest do
       end)
 
       send(Process.whereis(Connection), :health_check)
-      Process.sleep(100)
 
       state = Connection.get_status()
       assert state.health_failures == 1
@@ -117,7 +113,6 @@ defmodule Trenino.Simulator.ConnectionTest do
       end)
 
       send(Process.whereis(Connection), :health_check)
-      Process.sleep(100)
 
       state = Connection.get_status()
       assert state.status == :connected

@@ -319,8 +319,12 @@ defmodule Trenino.Simulator.Watcher do
     %{state | task: nil}
   end
 
+  # GaugeControllerTest polls faster through :simulator_watcher_interval_ms.
+  defp interval_ms,
+    do: Application.get_env(:trenino, :simulator_watcher_interval_ms, @interval_ms)
+
   defp schedule_tick(%State{} = state),
-    do: %{state | timer: Process.send_after(self(), :tick, @interval_ms)}
+    do: %{state | timer: Process.send_after(self(), :tick, interval_ms())}
 
   # Watchers
 

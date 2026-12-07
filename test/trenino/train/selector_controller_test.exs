@@ -90,6 +90,17 @@ defmodule Trenino.Train.SelectorControllerTest do
     Mimic.stub(SimulatorConnection, :get_status, fn -> ConnectionState.new() end)
   end
 
+  # Every action runs in a runner task that leaves `runners` once it finishes, so
+  # with no runner left every action already sent its message: a refute after
+  # this sees everything the controller did with the inputs sent so far.
+  defp settle(attempts \\ 200) do
+    cond do
+      :sys.get_state(SelectorController).runners == %{} -> :ok
+      attempts == 0 -> flunk("selector runners never finished")
+      true -> Process.sleep(5) && settle(attempts - 1)
+    end
+  end
+
   defp connected_status, do: %ConnectionState{status: :connected, client: @client}
 
   defp start_controller do
@@ -172,7 +183,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       read(ctx.controller, ctx, @pos1 + 5)
       read(ctx.controller, ctx, @pos1 - 5)
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "ignores readings in a dead zone and keeps the last position", ctx do
@@ -180,19 +192,23 @@ defmodule Trenino.Train.SelectorControllerTest do
       assert_receive {:set, @endpoint, +0.0}
 
       state = read(ctx.controller, ctx, @gap)
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert %{index: 0} = state.current[ctx.element.id]
 
       # Back into the same position from the gap: still nothing
       read(ctx.controller, ctx, @pos0)
-      refute_receive {:tap, _}, 100
-      refute_receive {:set, _, _}, 50
+      settle()
+      refute_received {:tap, _}
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "fires nothing for a reading in a dead zone before any position", ctx do
       state = read(ctx.controller, ctx, @gap)
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert state.current == %{}
     end
 
@@ -201,7 +217,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       send(ctx.controller, {:input_value_updated, "/dev/other", ctx.pin, @pos1})
       SelectorController.get_state()
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "broadcasts the new position", ctx do
@@ -222,7 +239,8 @@ defmodule Trenino.Train.SelectorControllerTest do
 
       assert state.active_train == nil
       assert state.current == %{}
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
   end
 
@@ -271,7 +289,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       state = activate(controller, ctx.train)
 
       assert_receive {:set, @endpoint, 2.0}
-      refute_receive {:tap, _}, 100
+      settle()
+      refute_received {:tap, _}
       assert %{index: 2} = state.current[ctx.element.id]
     end
 
@@ -280,7 +299,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       controller = start_controller()
 
       state = activate(controller, ctx.train)
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert state.current == %{}
 
       read(controller, ctx, @pos1)
@@ -295,7 +315,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       controller = start_controller()
       state = activate(controller, ctx.train)
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert state.current == %{}
     end
 
@@ -307,7 +328,8 @@ defmodule Trenino.Train.SelectorControllerTest do
 
       controller = start_controller()
       activate(controller, ctx.train)
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
 
       stub_simulator(:connected)
       send(controller, {:simulator_status_changed, connected_status()})
@@ -317,7 +339,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       # A repeated :connected broadcast does not re-sync
       send(controller, {:simulator_status_changed, connected_status()})
       SelectorController.get_state()
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "re-syncs after the simulator reconnects", ctx do
@@ -348,7 +371,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       SelectorController.reload_bindings()
       state = SelectorController.get_state()
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert %{index: 2} = state.current[ctx.element.id]
     end
 
@@ -396,7 +420,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       SelectorController.get_state()
 
       state = read(controller, ctx, @pos1)
-      refute_receive {:set, "Z", _}, 100
+      settle()
+      refute_received {:set, "Z", _}
       assert %{index: 1} = state.current[ctx.element.id]
     end
 
@@ -414,7 +439,8 @@ defmodule Trenino.Train.SelectorControllerTest do
 
       assert_receive {:selector_position_changed, ^element_id, nil}
       read(controller, ctx, @pos2)
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "deleting the element stops the selector", ctx do
@@ -453,7 +479,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       controller = start_controller()
       state = activate(controller, ctx.train)
 
-      refute_receive {:tap, _}, 100
+      settle()
+      refute_received {:tap, _}
       assert %{index: 1} = state.current[ctx.element.id]
 
       # A live move still taps
@@ -492,7 +519,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       # Already positioned: another device update does not re-fire
       send(controller, {:devices_updated, []})
       SelectorController.get_state()
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
   end
 
@@ -504,7 +532,8 @@ defmodule Trenino.Train.SelectorControllerTest do
 
       assert state.binding_lookup == %{}
       read(controller, ctx, @pos1)
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "loads bindings of an already active train on start", ctx do
@@ -563,7 +592,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       activate(controller, ctx.train)
       read(controller, ctx, @pos1)
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
 
     test "a position without actions only updates the current position", ctx do
@@ -573,7 +603,8 @@ defmodule Trenino.Train.SelectorControllerTest do
 
       state = read(controller, ctx, @pos1)
 
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
       assert %{index: 1} = state.current[ctx.element.id]
     end
   end
@@ -595,7 +626,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       state = read(ctx.controller, ctx, @pos1)
 
       assert_receive {:selector_position_changed, ^element_id, %{index: 1}}
-      refute_receive {:tap, _}, 100
+      settle()
+      refute_received {:tap, _}
       refute_received {:set, _, _}
       assert %{index: 1} = state.current[element_id]
     end
@@ -901,7 +933,8 @@ defmodule Trenino.Train.SelectorControllerTest do
       SelectorController.get_state()
 
       assert_receive {:selector_position_changed, ^element_id, %{index: 1, label: "Dim"}}
-      refute_receive {:set, _, _}, 100
+      settle()
+      refute_received {:set, _, _}
     end
   end
 end

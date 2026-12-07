@@ -93,21 +93,17 @@ defmodule Trenino.Serial.Connection.PortTimeoutTest do
 
   describe "list_devices when Connection GenServer is blocked" do
     test "returns empty list instead of crashing when GenServer is busy" do
+      test_pid = self()
       fake_pid = spawn(fn -> Process.sleep(:infinity) end)
 
       Circuits.UART
       |> stub(:start_link, fn -> {:ok, fake_pid} end)
-      |> stub(:open, fn _pid, _port, _opts ->
-        # Simulate UART.open blocking for longer than the GenServer.call timeout
-        Process.sleep(:infinity)
-      end)
+      |> stub(:open, fn _pid, _port, _opts -> block_until_released(test_pid) end)
       |> stub(:close, fn _pid -> :ok end)
 
       # Trigger a connection attempt that will block the GenServer
       GenServer.cast(Connection, {:connect, "/dev/tty.blocking-test"})
-
-      # Give the cast a moment to start processing (GenServer is now blocked)
-      Process.sleep(50)
+      assert_receive {:open_blocked, blocked}, 1_000
 
       # list_devices should return [] instead of crashing with :port_timed_out
       task =
@@ -120,22 +116,24 @@ defmodule Trenino.Serial.Connection.PortTimeoutTest do
       assert {:ok, devices} = result
       assert devices == []
 
+      # Let the blocked open return so the Connection stops at once instead of
+      # making the supervisor wait out its shutdown timeout.
+      send(blocked, :release_open)
       stop_supervised!(Connection)
       Process.exit(fake_pid, :kill)
     end
 
     test "connected_devices returns empty list when GenServer is busy" do
+      test_pid = self()
       fake_pid = spawn(fn -> Process.sleep(:infinity) end)
 
       Circuits.UART
       |> stub(:start_link, fn -> {:ok, fake_pid} end)
-      |> stub(:open, fn _pid, _port, _opts ->
-        Process.sleep(:infinity)
-      end)
+      |> stub(:open, fn _pid, _port, _opts -> block_until_released(test_pid) end)
       |> stub(:close, fn _pid -> :ok end)
 
       GenServer.cast(Connection, {:connect, "/dev/tty.blocking-test-2"})
-      Process.sleep(50)
+      assert_receive {:open_blocked, blocked}, 1_000
 
       task =
         Task.async(fn ->
@@ -147,6 +145,9 @@ defmodule Trenino.Serial.Connection.PortTimeoutTest do
       assert {:ok, devices} = result
       assert devices == []
 
+      # Let the blocked open return so the Connection stops at once instead of
+      # making the supervisor wait out its shutdown timeout.
+      send(blocked, :release_open)
       stop_supervised!(Connection)
       Process.exit(fake_pid, :kill)
     end
@@ -256,5 +257,12 @@ defmodule Trenino.Serial.Connection.PortTimeoutTest do
       if matching, do: assert(matching.status != :connected)
       assert Process.alive?(conn_pid)
     end
+  end
+
+  # Blocks UART.open in the Connection process past the call timeout, as an
+  # unresponsive port does, until the test sends :release_open.
+  defp block_until_released(test_pid) do
+    send(test_pid, {:open_blocked, self()})
+    receive do: (:release_open -> {:error, :eio})
   end
 end

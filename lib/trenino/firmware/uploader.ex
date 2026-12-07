@@ -43,6 +43,15 @@ defmodule Trenino.Firmware.Uploader do
   # waits 250ms after the port appears; the bootloader stays up for 8 seconds.
   @bootloader_port_settle_ms 500
 
+  # Tests shorten these through `config :trenino, :bootloader_timing`.
+  @bootloader_timing [
+    initial_wait_ms: @bootloader_initial_wait_ms,
+    poll_interval_ms: @bootloader_poll_interval_ms,
+    poll_deadline_ms: @bootloader_poll_deadline_ms,
+    reset_grace_ms: @bootloader_reset_grace_ms,
+    port_settle_ms: @bootloader_port_settle_ms
+  ]
+
   @doc """
   Returns alternate baud rates to try for a programmer when the initial
   baud rate fails. Filters out the already-tried baud rate.
@@ -314,7 +323,7 @@ defmodule Trenino.Firmware.Uploader do
         result =
           case Circuits.UART.open(uart, port, speed: 1200) do
             :ok ->
-              Process.sleep(@bootloader_initial_wait_ms)
+              Process.sleep(bootloader_timing(:initial_wait_ms))
               Circuits.UART.close(uart)
               Logger.info("Waiting for bootloader to start...")
               report_progress(callback, 0, "Waiting for bootloader port...")
@@ -374,10 +383,11 @@ defmodule Trenino.Firmware.Uploader do
       # Enumeration failed this round: retry without drawing conclusions about
       # which ports came or went.
       :error ->
-        if System.monotonic_time(:millisecond) - touched_at >= @bootloader_poll_deadline_ms do
+        if System.monotonic_time(:millisecond) - touched_at >=
+             bootloader_timing(:poll_deadline_ms) do
           {:error, :bootloader_port_not_found}
         else
-          Process.sleep(@bootloader_poll_interval_ms)
+          Process.sleep(bootloader_timing(:poll_interval_ms))
           poll_for_bootloader_port(original_port, ports_before, seen_gone?, touched_at)
         end
     end
@@ -407,16 +417,16 @@ defmodule Trenino.Firmware.Uploader do
         Logger.info("Bootloader re-enumerated on #{original_port}")
         settle_port({:ok, original_port})
 
-      original_present? and elapsed_ms >= @bootloader_reset_grace_ms ->
+      original_present? and elapsed_ms >= bootloader_timing(:reset_grace_ms) ->
         Logger.info("Original port #{original_port} never reset, using it")
         {:ok, original_port}
 
-      elapsed_ms >= @bootloader_poll_deadline_ms ->
+      elapsed_ms >= bootloader_timing(:poll_deadline_ms) ->
         Logger.warning("No ports available after bootloader trigger")
         {:error, :bootloader_port_not_found}
 
       true ->
-        Process.sleep(@bootloader_poll_interval_ms)
+        Process.sleep(bootloader_timing(:poll_interval_ms))
 
         poll_for_bootloader_port(
           original_port,
@@ -460,8 +470,14 @@ defmodule Trenino.Firmware.Uploader do
   end
 
   defp settle_port({:ok, _port} = result) do
-    Process.sleep(@bootloader_port_settle_ms)
+    Process.sleep(bootloader_timing(:port_settle_ms))
     result
+  end
+
+  defp bootloader_timing(key) do
+    :trenino
+    |> Application.get_env(:bootloader_timing, [])
+    |> Keyword.get(key, Keyword.fetch!(@bootloader_timing, key))
   end
 
   defp get_available_ports do

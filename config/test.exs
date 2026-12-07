@@ -92,6 +92,19 @@ config :trenino, :serial_connection_call_timeout_ms, 500
 # for boards that reset into their bootloader when the port opens).
 config :trenino, :serial_discovery_settle_ms, 0
 
+# Lever write retries. The budget (three retries) matches production; the
+# delays are shorter. LeverControllerTest sizes its refute windows from these.
+config :trenino, :lever_retry_delays_ms, [100, 100, 100]
+
+# Bootloader polling after a 1200bps touch, a fifth of production. The reset
+# grace stays many poll intervals long, so tests that count enumerations still
+# see the original port drop and come back before it runs out.
+config :trenino, :bootloader_timing,
+  initial_wait_ms: 20,
+  poll_interval_ms: 20,
+  reset_grace_ms: 400,
+  port_settle_ms: 100
+
 # Beta features are on in tests; tests for the gated-off state switch to
 # :setting (see Trenino.Beta)
 config :trenino, :beta_features, :all

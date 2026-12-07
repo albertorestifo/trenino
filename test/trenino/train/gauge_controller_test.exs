@@ -12,7 +12,16 @@ defmodule Trenino.Train.GaugeControllerTest do
   @half 945
   @full 1890
 
+  # The watcher samples the simulator and the controller ticks this often here,
+  # instead of every 200ms, so a refute window covers several samples quickly.
+  @samples_ms 50
+
   setup do
+    for {key, value} <- [simulator_watcher_interval_ms: @samples_ms, gauge_tick_ms: @samples_ms] do
+      Application.put_env(:trenino, key, value)
+      on_exit(fn -> Application.delete_env(:trenino, key) end)
+    end
+
     owner = self()
     client = %Client{base_url: "http://fake", api_key: "fake"}
     value = start_supervised!({Agent, fn -> 50 end}, id: :simulator_value)
@@ -102,8 +111,8 @@ defmodule Trenino.Train.GaugeControllerTest do
   } do
     pid = start_controller(train)
     assert_receive {:target, _, _, @half}, 500
-    # Several 200 ms samples of the same value go by without another command.
-    refute_receive {:target, _, _, _}, 700
+    # Several samples of the same value go by without another command.
+    refute_receive {:target, _, _, _}, @samples_ms * 6
 
     :sys.replace_state(pid, fn s ->
       put_in(s.sent[b.id].at, System.monotonic_time(:millisecond) - 5000)
@@ -125,7 +134,7 @@ defmodule Trenino.Train.GaugeControllerTest do
     pid = start_controller(train)
     assert_receive {:link, _}, 500
     assert_receive {:target, _, _, @half}, 500
-    refute_receive {:target, _, _, _}, 300
+    refute_receive {:target, _, _, _}, @samples_ms * 3
 
     send(pid, {:configuration_applied, "/dev/gauges", device, 7})
     assert_receive {:link, _}, 500
@@ -136,7 +145,7 @@ defmodule Trenino.Train.GaugeControllerTest do
     pid = start_controller(train)
     assert_receive {:link, _}, 500
     assert_receive {:target, _, _, @half}, 500
-    refute_receive {:target, _, _, _}, 300
+    refute_receive {:target, _, _, _}, @samples_ms * 3
 
     send(pid, {:devices_updated, []})
     assert_receive {:link, _}, 500
@@ -206,7 +215,7 @@ defmodule Trenino.Train.GaugeControllerTest do
       assert_receive {:gauge_binding_updated, ^id, %{failure: :manual_control, target: @half}},
                      500
 
-      refute_receive {:target, _, _, _}, 500
+      refute_receive {:target, _, _, _}, @samples_ms * 4
 
       Process.exit(holder, :kill)
       assert_receive {:target, _, _, @half}, 500
@@ -220,7 +229,7 @@ defmodule Trenino.Train.GaugeControllerTest do
 
       GaugeController.hold_manual(gauge.id, owner: self())
       set_value(ctx, 100)
-      refute_receive {:target, _, _, _}, 500
+      refute_receive {:target, _, _, _}, @samples_ms * 4
     end
 
     test "release_manual resends the train's target at once", %{train: train, gauge: gauge} do
@@ -228,7 +237,7 @@ defmodule Trenino.Train.GaugeControllerTest do
       GaugeController.hold_manual(gauge.id, owner: self())
       send(GaugeController, {:train_changed, train})
       assert_receive {:read, ["Speed"]}, 500
-      refute_receive {:target, _, _, _}, 500
+      refute_receive {:target, _, _, _}, @samples_ms * 4
 
       assert :ok = GaugeController.release_manual(gauge.id)
       refute GaugeController.manual?(gauge.id)
@@ -275,7 +284,7 @@ defmodule Trenino.Train.GaugeControllerTest do
 
     id = b.id
     assert_receive {:gauge_binding_updated, ^id, %{stale: true, target: @half}}, 1000
-    refute_receive {:target, _, _, _}, 500
+    refute_receive {:target, _, _, _}, @samples_ms * 4
     refute Map.has_key?(:sys.get_state(pid).sent, b.id)
   end
 

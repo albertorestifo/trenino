@@ -11,6 +11,13 @@ defmodule Trenino.Train.LeverControllerTest do
   alias Trenino.Train.LeverController
 
   @endpoint "CurrentDrivableActor/Throttle(Lever).InputValue"
+
+  # Retries wait 100ms in tests (config/test.exs). A retry must not arrive
+  # within @not_yet_ms of the failure, and a cancelled or exhausted retry must
+  # not arrive within @never_ms, several retry delays.
+  @retry_ms 100
+  @not_yet_ms div(@retry_ms, 2)
+  @never_ms @retry_ms * 3
   setup :set_mimic_global
 
   setup do
@@ -73,7 +80,8 @@ defmodule Trenino.Train.LeverControllerTest do
       wait_for_writer_release(controller)
 
       send(controller, {:input_value_updated, context.port, context.pin, 500})
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
     end
 
     test "writes again when the value changes back", context do
@@ -118,7 +126,7 @@ defmodule Trenino.Train.LeverControllerTest do
       assert_receive {:set_started, 0.5, writer}, 1_000
 
       send(writer, :release_set)
-      refute_receive {:set_started, _, _}, 100
+      refute_receive {:set_started, _, _}, @not_yet_ms
 
       send(
         controller,
@@ -127,16 +135,16 @@ defmodule Trenino.Train.LeverControllerTest do
 
       assert_receive {:set_started, 0.5, writer}, 1_000
       send(writer, :release_set)
-      refute_receive {:set_started, _, _}, 100
+      refute_receive {:set_started, _, _}, @not_yet_ms
     end
 
     test "retries a final transient failure without another input", context do
       {controller, writer} = start_blocked_write(context)
       send(writer, {:finish, {:error, :timeout}})
-      refute_receive {:attempt, _, _}, 100
+      refute_receive {:attempt, _, _}, @not_yet_ms
       assert_receive {:attempt, 0.5, retry}, 1_000
       send(retry, {:finish, {:ok, %{}}})
-      refute_receive {:attempt, _, _}, 1_000
+      refute_receive {:attempt, _, _}, @never_ms
       assert LeverController.get_state().pending == %{}
       assert Process.alive?(controller)
     end
@@ -177,7 +185,7 @@ defmodule Trenino.Train.LeverControllerTest do
       for raw <- [600, 700, 900],
           do: send(controller, {:input_value_updated, context.port, context.pin, raw})
 
-      refute_receive {:attempt, _, _}, 100
+      refute_receive {:attempt, _, _}, @not_yet_ms
       assert_receive {:attempt, 0.9, retry}, 1_000
       send(retry, {:finish, {:ok, %{}}})
     end
@@ -191,7 +199,7 @@ defmodule Trenino.Train.LeverControllerTest do
         send(retry, {:finish, {:error, :timeout}})
       end
 
-      refute_receive {:attempt, _, _}, 1_000
+      refute_receive {:attempt, _, _}, @never_ms
     end
 
     test "disconnect suspends retries until reconnect and retains the latest input", context do
@@ -208,7 +216,7 @@ defmodule Trenino.Train.LeverControllerTest do
       for raw <- [600, 700, 900],
           do: send(controller, {:input_value_updated, context.port, context.pin, raw})
 
-      refute_receive {:attempt, _, _}, 500
+      refute_receive {:attempt, _, _}, @never_ms
       connect_simulator()
       send(controller, {:simulator_status_changed, %ConnectionState{status: :connected}})
       assert_receive {:attempt, 0.9, retry}, 1_000
@@ -234,7 +242,7 @@ defmodule Trenino.Train.LeverControllerTest do
 
         assert LeverController.get_state().pending == %{}
         assert Process.read_timer(timer) == false
-        refute_receive {:attempt, _, _}, 500
+        refute_receive {:attempt, _, _}, @never_ms
       end
     end
 
@@ -319,16 +327,16 @@ defmodule Trenino.Train.LeverControllerTest do
       sweep = start_sweep()
 
       for raw <- [500, 700], do: send_input(context, raw)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       finish_sweep(sweep)
 
       # Noise around the last hardware position does not overwrite the
       # position the analyzer restored.
       send_input(context, 710)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       send_input(context, 800)
       assert_receive {:attempt, 0.8, _writer}, 1_000
@@ -344,8 +352,8 @@ defmodule Trenino.Train.LeverControllerTest do
       start_sweep() |> finish_sweep()
 
       send_input(context, 510)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       # The analyzer restored the lever, so the old target is not deduplicated.
       send_input(context, 450)
@@ -356,8 +364,8 @@ defmodule Trenino.Train.LeverControllerTest do
       start_sweep() |> finish_sweep()
 
       send_input(context, 300)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       send_input(context, 400)
       assert_receive {:attempt, 0.4, _writer}, 1_000
@@ -380,7 +388,7 @@ defmodule Trenino.Train.LeverControllerTest do
       state = LeverController.get_state()
       assert state.retries == %{}
       assert state.pending == %{}
-      refute_receive {:attempt, _, _}, 500
+      refute_receive {:attempt, _, _}, @never_ms
 
       finish_sweep(sweep)
     end
@@ -393,8 +401,8 @@ defmodule Trenino.Train.LeverControllerTest do
       wait_until(fn -> LeverController.get_state().sweeps == %{} end)
 
       send_input(context, 500)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       send_input(context, 900)
       assert_receive {:attempt, 0.9, _writer}, 1_000
@@ -409,8 +417,8 @@ defmodule Trenino.Train.LeverControllerTest do
       assert map_size(LeverController.get_state().held) == 1
 
       send_input(context, 510)
-      LeverController.get_state()
-      refute_receive {:attempt, _, _}, 100
+      settle()
+      refute_received {:attempt, _, _}
 
       send_input(context, 600)
       assert_receive {:attempt, 0.6, _writer}, 1_000
@@ -453,8 +461,8 @@ defmodule Trenino.Train.LeverControllerTest do
       sweep = start_sweep(@simrail_endpoint)
 
       send_input(context, 500)
-      LeverController.get_state()
-      refute_receive {:simulator_set, _, _}, 100
+      settle()
+      refute_received {:simulator_set, _, _}
 
       finish_sweep(sweep)
     end
@@ -670,10 +678,15 @@ defmodule Trenino.Train.LeverControllerTest do
     {controller, writer}
   end
 
-  defp wait_for_writer_release(controller, attempts \\ 20)
+  # Every write runs in a writer task held in `pending` until it reports back,
+  # so with no writer left every write already happened: a refute after this
+  # sees everything the controller sent for the inputs so far.
+  defp settle, do: wait_for_writer_release(Process.whereis(LeverController))
+
+  defp wait_for_writer_release(controller, attempts \\ 200)
 
   defp wait_for_writer_release(_controller, 0),
-    do: flunk("crashed writer retained its pending slot")
+    do: flunk("a writer never released its pending slot")
 
   defp wait_for_writer_release(controller, attempts) do
     if Enum.any?(LeverController.get_state().pending, fn {_, {_, _, task}} ->

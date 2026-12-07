@@ -71,9 +71,6 @@ defmodule Trenino.Train.ButtonControllerTest do
       # Simulate train activation by sending the message directly
       send(Process.whereis(ButtonController), {:train_changed, train})
 
-      # Allow message processing
-      Process.sleep(50)
-
       state = ButtonController.get_state()
 
       assert state.active_train.id == train.id
@@ -109,7 +106,6 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "loads bindings when train is activated", %{train: train, input: input} do
       # Simulate train activation
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
 
@@ -126,7 +122,6 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "clears bindings when train is deactivated", %{train: train} do
       # Activate train
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       # Verify train is active
       state = ButtonController.get_state()
@@ -134,7 +129,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Deactivate train
       send(Process.whereis(ButtonController), {:train_changed, nil})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       assert state.active_train == nil
@@ -151,7 +145,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Activate train
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
 
@@ -190,7 +183,6 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "stores custom on/off values in binding lookup", %{train: train, input: input} do
       # Activate train
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       # Button inputs use input_id as key
@@ -232,7 +224,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       binding_info = state.binding_lookup[input.id]
@@ -254,7 +245,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       binding_info = state.binding_lookup[input.id]
@@ -275,7 +265,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       binding_info = state.binding_lookup[input.id]
@@ -311,7 +300,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Activate train
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       # Inject input_lookup mapping since we don't have actual serial connections
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
@@ -327,7 +315,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Simulate button press
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, element.id)
@@ -338,14 +325,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "clears active button when released", %{element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, element.id)
 
       # Release button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 0})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       refute Map.has_key?(state.active_buttons, element.id)
@@ -354,14 +339,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "button is removed from active_buttons on release", %{element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, element.id)
 
       # Release button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 0})
-      Process.sleep(20)
 
       # Button should be removed from active_buttons (which stops the repeat loop)
       state = ButtonController.get_state()
@@ -371,14 +354,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "cancels active buttons on train change", %{element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, element.id)
 
       # Change train (deactivate)
       send(Process.whereis(ButtonController), {:train_changed, nil})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert state.active_buttons == %{}
@@ -387,14 +368,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "cancels active buttons on reload_bindings", %{train: train, element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, element.id)
 
       # Reload bindings
       ButtonController.reload_bindings()
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       # Active buttons should be cleared
@@ -406,15 +385,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "ignores stale momentary_repeat messages after release", %{element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 1})
-      Process.sleep(20)
 
       # Release button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 5, 0})
-      Process.sleep(20)
 
       # Send a stale momentary_repeat message (shouldn't crash)
       send(Process.whereis(ButtonController), {:momentary_repeat, element.id})
-      Process.sleep(20)
 
       # Controller should still be running
       state = ButtonController.get_state()
@@ -458,7 +434,6 @@ defmodule Trenino.Train.ButtonControllerTest do
       end)
 
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 5}, input.id)}
@@ -517,7 +492,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Activate train
       send(Process.whereis(ButtonController), {:train_changed, train})
-      Process.sleep(50)
 
       # Inject input_lookup mapping since we don't have actual serial connections
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
@@ -530,7 +504,6 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "does not create active button entry when pressed", %{element: element} do
       # Simulate button press
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 10, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       # Simple mode should NOT track active buttons (no timer needed)
@@ -540,14 +513,12 @@ defmodule Trenino.Train.ButtonControllerTest do
     test "updates last_sent_values on press and release", %{element: element} do
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 10, 1})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert state.last_sent_values[element.id] == 1.0
 
       # Release button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 10, 0})
-      Process.sleep(20)
 
       state = ButtonController.get_state()
       assert state.last_sent_values[element.id] == 0.0
@@ -601,7 +572,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       binding_info = state.binding_lookup[ctx.input.id]
@@ -622,7 +592,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       state = ButtonController.get_state()
       binding_info = state.binding_lookup[ctx.input.id]
@@ -639,7 +608,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -647,7 +615,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 15, 1})
-      Process.sleep(5)
 
       state = ButtonController.get_state()
       assert Map.has_key?(state.active_buttons, ctx.element.id)
@@ -662,7 +629,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -670,12 +636,15 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 15, 1})
+      task_pid = ButtonController.get_state().active_buttons[ctx.element.id].sequence_task
+      ref = Process.monitor(task_pid)
 
-      # Wait for sequence to complete (100ms delay + buffer)
-      Process.sleep(200)
+      # The sequence (one command after a 100ms delay) finishes on its own.
+      assert_receive {:DOWN, ^ref, :process, ^task_pid, _}, 1_000
 
-      state = ButtonController.get_state()
-      refute Map.has_key?(state.active_buttons, ctx.element.id)
+      wait_until(fn ->
+        not Map.has_key?(ButtonController.get_state().active_buttons, ctx.element.id)
+      end)
     end
 
     test "a momentary release lets the sequence finish", ctx do
@@ -687,7 +656,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -718,7 +686,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       # Manually set on_sequence to nil in the binding lookup to test the nil case
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
@@ -734,7 +701,6 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Press button
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 15, 1})
-      Process.sleep(20)
 
       # Should skip - no active button created
       state = ButtonController.get_state()
@@ -750,7 +716,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -777,7 +742,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -785,18 +749,18 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       # Press button to start sequence
       send(Process.whereis(ButtonController), {:input_value_updated, "COM1", 15, 1})
-      Process.sleep(5)
 
       state = ButtonController.get_state()
       task_pid = state.active_buttons[ctx.element.id].sequence_task
       assert Process.alive?(task_pid)
 
+      ref = Process.monitor(task_pid)
+
       # Change train (deactivate)
       send(Process.whereis(ButtonController), {:train_changed, nil})
-      Process.sleep(20)
 
       # Task should be killed
-      refute Process.alive?(task_pid)
+      assert_receive {:DOWN, ^ref, :process, ^task_pid, :killed}, 1_000
 
       state = ButtonController.get_state()
       assert state.active_buttons == %{}
@@ -818,7 +782,6 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       :sys.replace_state(Process.whereis(ButtonController), fn state ->
         %{state | input_lookup: Map.put(state.input_lookup, {"COM1", 15}, ctx.input.id)}
@@ -844,11 +807,9 @@ defmodule Trenino.Train.ButtonControllerTest do
         })
 
       send(Process.whereis(ButtonController), {:train_changed, ctx.train})
-      Process.sleep(50)
 
       # Send a stale sequence_complete message (for an element not in active_buttons)
       send(Process.whereis(ButtonController), {:sequence_complete, 999_999})
-      Process.sleep(10)
 
       # Controller should still be running and not crash
       state = ButtonController.get_state()
@@ -896,6 +857,16 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       refute_received {:subscribed, ^port}
       assert MapSet.member?(state.subscribed_ports, port)
+    end
+  end
+
+  defp wait_until(fun, attempts \\ 100)
+  defp wait_until(_fun, 0), do: flunk("condition never became true")
+
+  defp wait_until(fun, attempts) do
+    unless fun.() do
+      Process.sleep(10)
+      wait_until(fun, attempts - 1)
     end
   end
 end

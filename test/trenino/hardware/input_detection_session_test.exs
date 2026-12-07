@@ -88,21 +88,25 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       assert detection.device_name == device.name
     end
 
-    test "does not trigger on same value repeated", %{button: button} do
+    test "does not trigger on same value repeated", %{button: button, pid: pid} do
       broadcast_input(@test_port, button.pin, 0)
       broadcast_input(@test_port, button.pin, 0)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
 
-    test "does not detect analog inputs when filtering for buttons", %{device: device} do
+    test "does not detect analog inputs when filtering for buttons", %{device: device, pid: pid} do
       {:ok, analog} =
         Hardware.create_input(device.id, %{pin: 10, input_type: :analog})
 
       broadcast_input(@test_port, analog.pin, 0)
       broadcast_input(@test_port, analog.pin, 1023)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
   end
 
@@ -138,12 +142,14 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       assert detection.value == 600
     end
 
-    test "does not detect small analog change below threshold", %{analog: analog} do
+    test "does not detect small analog change below threshold", %{analog: analog, pid: pid} do
       broadcast_input(@test_port, analog.pin, 500)
       # Change of 30 is below threshold of 50
       broadcast_input(@test_port, analog.pin, 530)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
 
     test "detects analog change in negative direction", %{analog: analog} do
@@ -155,14 +161,16 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       assert detection.value == 430
     end
 
-    test "does not detect button inputs when filtering for analog", %{device: device} do
+    test "does not detect button inputs when filtering for analog", %{device: device, pid: pid} do
       {:ok, button} =
         Hardware.create_input(device.id, %{pin: 5, input_type: :button, debounce: 50})
 
       broadcast_input(@test_port, button.pin, 0)
       broadcast_input(@test_port, button.pin, 1)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
   end
 
@@ -187,21 +195,28 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
         end
       end)
 
-      %{sensor: sensor}
+      %{sensor: sensor, pid: pid}
     end
 
-    test "ignores a move under 3 degrees, which is more than 50 counts", %{sensor: sensor} do
+    test "ignores a move under 3 degrees, which is more than 50 counts", %{
+      sensor: sensor,
+      pid: pid
+    } do
       broadcast_input(@test_port, sensor.pin, 8000)
       broadcast_input(@test_port, sensor.pin, 8120)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
 
-    test "ignores jitter across the 16383/0 point", %{sensor: sensor} do
+    test "ignores jitter across the 16383/0 point", %{sensor: sensor, pid: pid} do
       broadcast_input(@test_port, sensor.pin, 16_380)
       broadcast_input(@test_port, sensor.pin, 3)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
 
     test "detects a move over 3 degrees, also across 0", %{sensor: sensor} do
@@ -288,11 +303,11 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       {:ok, session_pid} = InputDetectionSession.start(callback_pid, input_type: :any)
       assert Process.alive?(session_pid)
 
+      ref = Process.monitor(session_pid)
       send(callback_pid, :die)
-      # Give the session time to notice the monitor
-      Process.sleep(100)
 
-      refute Process.alive?(session_pid)
+      # The session notices the monitor and stops.
+      assert_receive {:DOWN, ^ref, :process, ^session_pid, _}, 1_000
     end
   end
 
@@ -311,12 +326,14 @@ defmodule Trenino.Hardware.InputDetectionSessionTest do
       %{pid: pid}
     end
 
-    test "ignores events for pins not in any device configuration" do
+    test "ignores events for pins not in any device configuration", %{pid: pid} do
       # Pin 99 is not configured in any device
       broadcast_input(@test_port, 99, 0)
       broadcast_input(@test_port, 99, 1)
 
-      refute_receive {:input_detected, _}, 200
+      # The session handles inputs in order, so once it answers it has seen them all.
+      :sys.get_state(pid)
+      refute_received {:input_detected, _}
     end
   end
 end

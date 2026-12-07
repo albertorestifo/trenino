@@ -272,7 +272,8 @@ defmodule Trenino.Firmware.UploadFlowTest do
                Uploader.upload("COM5", "micro", hex_file)
 
       # avrdude waits for the new port to settle before opening it.
-      assert duration_ms >= 500
+      settle_ms = Application.fetch_env!(:trenino, :bootloader_timing)[:port_settle_ms]
+      assert duration_ms >= settle_ms
     end
 
     test "waits for the original port to drop and re-enumerate (macOS/Linux scenario)", %{
@@ -330,7 +331,7 @@ defmodule Trenino.Firmware.UploadFlowTest do
       end)
 
       assert {:ok, %{duration_ms: duration_ms}} = Uploader.upload(port, "micro", hex_file)
-      assert duration_ms >= 2_000
+      assert duration_ms >= Application.fetch_env!(:trenino, :bootloader_timing)[:reset_grace_ms]
     end
 
     test "ignores enumeration failures instead of treating every port as new", %{

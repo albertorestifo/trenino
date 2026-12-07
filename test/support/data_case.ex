@@ -128,6 +128,24 @@ defmodule Trenino.DataCase do
   def setup_sandbox(tags) do
     pid = Sandbox.start_owner!(Trenino.Repo, shared: not tags[:async])
     on_exit(fn -> Sandbox.stop_owner(pid) end)
+
+    # Registered after stop_owner, so it runs before it (on_exit is last in, first out).
+    unless tags[:async], do: on_exit(&drain_configuration_manager/0)
+  end
+
+  @doc """
+  ConfigurationManager is a global process that writes to the database from its own
+  mailbox (confirming a stored configuration, for one). A test that sends it a message
+  and ends without a barrier lets that write run while the sandbox owner is stopped:
+  the shared connection is torn down mid-statement and the next test's connection, which
+  already holds a read snapshot from its first uniqueness check, gets an immediate
+  `Database busy` on its INSERT (SQLite never waits on a read-to-write upgrade it
+  would deadlock on, so `busy_timeout` does not apply). Draining the mailbox while the
+  owner is still alive keeps the write inside the test that caused it.
+  """
+  def drain_configuration_manager do
+    if pid = Process.whereis(Trenino.Hardware.ConfigurationManager), do: :sys.get_state(pid)
+    :ok
   end
 
   @doc """

@@ -62,6 +62,7 @@ defmodule Trenino.Train.LeverController do
   alias Trenino.Train
   alias Trenino.Train.{LeverConfig, LeverInputBinding, LeverMapper}
 
+  # Tests shorten these through `config :trenino, :lever_retry_delays_ms`.
   @retry_delays [200, 400, 800]
 
   defmodule State do
@@ -574,7 +575,7 @@ defmodule Trenino.Train.LeverController do
   defp schedule_retry(state, id) do
     retry = Map.get(state.retries, id, %{attempts: 0, timer: nil, token: nil})
 
-    with delay when is_integer(delay) <- Enum.at(@retry_delays, retry.attempts),
+    with delay when is_integer(delay) <- Enum.at(retry_delays(), retry.attempts),
          true <- simulator_connected?() do
       token = make_ref()
       timer = Process.send_after(self(), {:retry_write, id, token}, delay)
@@ -592,6 +593,8 @@ defmodule Trenino.Train.LeverController do
         state
     end
   end
+
+  defp retry_delays, do: Application.get_env(:trenino, :lever_retry_delays_ms, @retry_delays)
 
   defp clear_retry(state, id) do
     case Map.get(state.retries, id) do

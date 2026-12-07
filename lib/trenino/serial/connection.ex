@@ -23,6 +23,8 @@ defmodule Trenino.Serial.Connection do
   # that is plugged in connects within a couple of seconds.
   # Failed ports are retried with a growing backoff (DeviceConnection.retry_backoff_ms/1).
   @default_scan_interval_ms 2_000
+  # The first scan waits for the app to settle after startup.
+  @default_initial_scan_delay_ms 1_000
   # Timeout for cleanup operations (failsafe if task crashes)
   @cleanup_timeout_ms 5_000
   # Timeout for discovery operations (3s settle + 5×1s reads + buffer)
@@ -272,7 +274,15 @@ defmodule Trenino.Serial.Connection do
     # that into a message instead of taking this server down with it. The
     # :DOWN monitor handler does the state bookkeeping.
     Process.flag(:trap_exit, true)
-    schedule_discovery(1_000)
+
+    schedule_discovery(
+      Application.get_env(
+        :trenino,
+        :serial_initial_scan_delay_ms,
+        @default_initial_scan_delay_ms
+      )
+    )
+
     {:ok, state}
   end
 

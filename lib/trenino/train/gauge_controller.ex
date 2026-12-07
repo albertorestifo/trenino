@@ -186,7 +186,7 @@ defmodule Trenino.Train.GaugeController do
 
   def handle_info({:tick, generation}, %State{generation: generation} = s) do
     s = s |> expire_manual() |> expire_samples()
-    {:noreply, %{s | timer: Process.send_after(self(), {:tick, generation}, @tick_ms)}}
+    {:noreply, %{s | timer: Process.send_after(self(), {:tick, generation}, tick_ms())}}
   end
 
   def handle_info({:DOWN, ref, :process, _, _}, s) do
@@ -298,9 +298,12 @@ defmodule Trenino.Train.GaugeController do
         links: %{},
         last_error: nil,
         generation: generation,
-        timer: if(train, do: Process.send_after(self(), {:tick, generation}, @tick_ms))
+        timer: if(train, do: Process.send_after(self(), {:tick, generation}, tick_ms()))
     }
   end
+
+  # GaugeControllerTest ticks faster through :gauge_tick_ms.
+  defp tick_ms, do: Application.get_env(:trenino, :gauge_tick_ms, @tick_ms)
 
   defp apply_sample(s, id, b, value) do
     with {:ok, raw} <- sample(value, b.value_key),
