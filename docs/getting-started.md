@@ -74,7 +74,7 @@ Once Trenino is running and your hardware is connected:
 ### Step 3: Connect and Calibrate Hardware
 
 1. Plug in your hardware device via USB
-2. Click **Scan Devices** or wait for auto-discovery
+2. Click **Scan** in the devices menu or wait for auto-discovery
 3. Click **Apply to Device** on your configuration
 4. For each analog input, click **Calibrate**:
    - Hold at minimum → samples are collected automatically
