@@ -25,13 +25,30 @@ defmodule Trenino.SentryFilter do
   # the Windows error into an atom holding its system message text, which
   # Windows translates into the user's language (`:"The pipe is being closed.\r\n"`,
   # `:"Se está cerrando la canalización.\r\n"`), so the rules match the shape of
-  # a Windows system message (a sentence ending in `.\r\n`) rather than its text.
-  # The text appears inspected in a logger_std_h crash reason, in the message of
-  # the `ArgumentError` its badarg normalizes to, and in user_drv's
-  # `Writer crashed (~p)`.
-  @windows_device_cause ~r/error_info: %\{cause: \{:device, :"[^"]+\.\\r\\n"\}/u
-  @windows_device_badarg_message ~r/\Aerrors were found at the given arguments: unknown error: '[^']+\.\\r\\n'\z/u
-  @windows_device_writer_crash ~r/\AWriter crashed \('[^']+\.\\r\\n'\)\z/u
+  # a Windows system message (a sentence ending in a full stop and `\r\n`) rather
+  # than its text. The text appears inspected in a logger_std_h crash reason
+  # (Elixir `inspect`, `:"..."`), in the message of the `ArgumentError` its badarg
+  # normalizes to (`~tp`, `'...'`), and in user_drv's `Writer crashed (~p)`
+  # (`'...'`, with non-Latin-1 characters escaped as `\x{...}`). Inside the quotes
+  # a backslash escapes the next character (`d\'être` in French). The full stop
+  # is ASCII or the ideographic `。` (Japanese, Chinese), literal or escaped.
+  #
+  # No `u` flag: the patterns work on UTF-8 bytes, and a unicode regex raises on
+  # an event text that is not valid UTF-8, which would drop that event.
+  @windows_full_stop ~S"(?:\.|。|\\x\{3002\})\\r\\n"
+  @windows_device_cause Regex.compile!(
+                          ~S<error_info: %\{cause: \{:device, :"(?:[^"\\]|\\.)+> <>
+                            @windows_full_stop <> ~S<"\}>
+                        )
+  @windows_device_badarg_message Regex.compile!(
+                                   ~S<\Aerrors were found at the given arguments: > <>
+                                     ~S<unknown error: '(?:[^'\\]|\\.)+> <>
+                                     @windows_full_stop <> ~S<'\z>
+                                 )
+  @windows_device_writer_crash Regex.compile!(
+                                 ~S<\AWriter crashed \('(?:[^'\\]|\\.)+> <>
+                                   @windows_full_stop <> ~S<'\)\z>
+                               )
 
   @doc """
   Returns `true` when the event is known noise.
@@ -114,8 +131,8 @@ defmodule Trenino.SentryFilter do
          exception: exceptions
        })
        when is_binary(message) and is_list(exceptions) do
-    Regex.match?(@windows_device_badarg_message, message) and
-      Enum.any?(exceptions, &logger_std_h_frame?/1)
+    Enum.any?(exceptions, &logger_std_h_frame?/1) and
+      Regex.match?(@windows_device_badarg_message, message)
   end
 
   defp logger_std_h_badarg?(_event), do: false
@@ -127,8 +144,8 @@ defmodule Trenino.SentryFilter do
   defp logger_std_h_frame?(_exception), do: false
 
   defp user_drv_writer_crashed?(%Event{extra: extra} = event) when is_map(extra) do
-    windows_device_writer_crash?(message_text(event.message)) and
-      logger_metadata_file(extra) == "user_drv.erl"
+    logger_metadata_file(extra) == "user_drv.erl" and
+      windows_device_writer_crash?(message_text(event.message))
   end
 
   defp user_drv_writer_crashed?(_event), do: false

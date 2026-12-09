@@ -347,6 +347,90 @@ defmodule Trenino.SentryFilterTest do
       refute SentryFilter.drop?(writer_crashed_event(@closed_pipe_es, metadata))
     end
 
+    # ERROR_NO_DATA as Windows words it in other languages: an apostrophe, which
+    # Erlang escapes inside '...', and the ideographic full stop.
+    for {language, closed_pipe} <- [
+          french: :"Le canal de communication est sur le point d'être fermé.\r\n",
+          japanese: :"パイプを閉じています。\r\n",
+          chinese: :"管道正在被关闭。\r\n"
+        ] do
+      @tag closed_pipe: closed_pipe
+      test "drops each closed pipe event on a #{language} Windows", %{closed_pipe: closed_pipe} do
+        assert SentryFilter.drop?(writer_crashed_event(closed_pipe))
+        assert SentryFilter.drop?(logger_std_h_write_failed_event(closed_pipe))
+
+        assert SentryFilter.drop?(
+                 logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(closed_pipe))
+               )
+      end
+    end
+
+    test "keeps an OTP stdout writer error that is not a whole Windows system message" do
+      # No full stop before the line break.
+      no_full_stop = :"The pipe is being closed\r\n"
+
+      refute SentryFilter.drop?(writer_crashed_event(no_full_stop))
+      refute SentryFilter.drop?(logger_std_h_write_failed_event(no_full_stop))
+
+      refute SentryFilter.drop?(
+               logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(no_full_stop))
+             )
+
+      # The message has text around it.
+      writer = writer_crashed_event(@closed_pipe)
+      text = writer.message.formatted
+
+      for other <- ["#{text} and more", "Before: #{text}"] do
+        refute SentryFilter.drop?(%{writer | message: %Message{formatted: other}})
+      end
+
+      badarg = logger_std_h_badarg_event(@closed_pipe_badarg_stacktrace)
+      message = badarg.original_exception.message
+
+      for other <- ["#{message} and more", "Before: #{message}"] do
+        refute SentryFilter.drop?(%{badarg | original_exception: %ArgumentError{message: other}})
+      end
+
+      # The device error is not the cause in the crash reason.
+      write_failed = logger_std_h_write_failed_event()
+
+      reason =
+        String.replace(
+          write_failed.extra.crash_reason,
+          "error_info: %{cause:",
+          "error_info: %{other:"
+        )
+
+      refute SentryFilter.drop?(%{
+               write_failed
+               | extra: %{write_failed.extra | crash_reason: reason}
+             })
+    end
+
+    test "keeps an event whose text is not valid UTF-8 without raising" do
+      invalid = <<"Unexpected frame: ", 0xFF, 0x01, 0x80>>
+
+      refute SentryFilter.drop?(
+               event(message: %Message{formatted: invalid}, extra: %{logger_metadata: %{}})
+             )
+
+      refute SentryFilter.drop?(
+               event(
+                 message: %Message{formatted: <<"Writer crashed (", 0xFF, ")">>},
+                 extra: %{logger_metadata: %{file: "user_drv.erl"}}
+               )
+             )
+
+      stacktrace = closed_pipe_badarg_stacktrace(@closed_pipe)
+
+      event = %{
+        logger_std_h_badarg_event(stacktrace)
+        | original_exception: %ArgumentError{message: invalid}
+      }
+
+      refute SentryFilter.drop?(event)
+    end
+
     test "keeps events that are not Sentry events" do
       refute SentryFilter.drop?(%{message: "boom"})
     end
