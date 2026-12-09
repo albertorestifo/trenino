@@ -29,6 +29,10 @@ defmodule Trenino.SentryFilterTest do
   # (ERROR_NO_DATA). One incident, three Sentry issues: TRENINO-J, -K and -M.
   @closed_pipe :"The pipe is being closed.\r\n"
 
+  # The same error on a Windows set to Spanish. Windows translates its system
+  # messages, and the BEAM reports them as atoms of that text (TRENINO-N).
+  @closed_pipe_es :"Se está cerrando la canalización.\r\n"
+
   # Stacktrace of the `badarg` raised in the logger_std_h file control process.
   @closed_pipe_badarg_stacktrace [
     {:io, :put_chars,
@@ -234,9 +238,14 @@ defmodule Trenino.SentryFilterTest do
       assert SentryFilter.drop?(event)
     end
 
-    test "keeps a logger_std_h write failure for another device error" do
+    test "drops the logger_std_h crash when Windows reports the error in another language" do
+      assert SentryFilter.drop?(logger_std_h_write_failed_event(@closed_pipe_es))
+      assert SentryFilter.drop?(logger_std_h_write_failed_event(:"The handle is invalid.\r\n"))
+    end
+
+    test "keeps a logger_std_h write failure that is not a Windows device error" do
       refute SentryFilter.drop?(logger_std_h_write_failed_event(:epipe))
-      refute SentryFilter.drop?(logger_std_h_write_failed_event(:"The handle is invalid.\r\n"))
+      refute SentryFilter.drop?(logger_std_h_write_failed_event(:"The pipe is being closed."))
     end
 
     test "keeps a logger_std_h crash for another reason" do
@@ -266,11 +275,24 @@ defmodule Trenino.SentryFilterTest do
       assert SentryFilter.drop?(event)
     end
 
-    test "keeps a logger_std_h badarg for another device error" do
-      event =
-        logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(:"The handle is invalid.\r\n"))
+    test "drops the logger_std_h badarg when Windows reports the error in another language" do
+      event = logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(@closed_pipe_es))
 
-      refute SentryFilter.drop?(event)
+      assert [%{value: value}] = event.exception
+
+      assert value ==
+               "errors were found at the given arguments: unknown error: " <>
+                 ~S|'Se está cerrando la canalización.\r\n'|
+
+      assert SentryFilter.drop?(event)
+    end
+
+    test "keeps a logger_std_h badarg that is not a Windows device error" do
+      refute SentryFilter.drop?(logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(:epipe)))
+
+      refute SentryFilter.drop?(
+               logger_std_h_badarg_event(closed_pipe_badarg_stacktrace(:"pipe closed"))
+             )
     end
 
     test "keeps a closed pipe badarg raised outside logger_std_h" do
@@ -301,9 +323,20 @@ defmodule Trenino.SentryFilterTest do
       assert SentryFilter.drop?(event)
     end
 
+    test "drops the user_drv writer crash when Windows reports the error in another language" do
+      event = writer_crashed_event(@closed_pipe_es)
+
+      # The shape reported as TRENINO-N.
+      assert event.message.formatted ==
+               ~S|Writer crashed ('Se está cerrando la canalización.\r\n')|
+
+      assert SentryFilter.drop?(event)
+    end
+
     test "keeps a user_drv writer crash for another reason" do
       refute SentryFilter.drop?(writer_crashed_event(:badarg))
-      refute SentryFilter.drop?(writer_crashed_event(:"The handle is invalid.\r\n"))
+      refute SentryFilter.drop?(writer_crashed_event({:badarg, @closed_pipe}))
+      refute SentryFilter.drop?(writer_crashed_event(:"The pipe is being closed."))
     end
 
     test "keeps a closed pipe writer crash that is not from user_drv" do
@@ -311,6 +344,7 @@ defmodule Trenino.SentryFilterTest do
 
       refute SentryFilter.drop?(writer_crashed_event(@closed_pipe, metadata))
       refute SentryFilter.drop?(writer_crashed_event(@closed_pipe, %{}))
+      refute SentryFilter.drop?(writer_crashed_event(@closed_pipe_es, metadata))
     end
 
     test "keeps events that are not Sentry events" do

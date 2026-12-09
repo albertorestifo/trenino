@@ -20,14 +20,18 @@ defmodule Trenino.SentryFilter do
   # `{:tcp_error, socket, reason}` message. Only an abortive close by the peer.
   @connection_abort_reasons [":econnaborted", ":econnreset"]
 
-  # How Windows reports a write to a pipe whose read end was closed
-  # (ERROR_NO_DATA), as the atom `:"The pipe is being closed.\r\n"` appears in
-  # each event: inspected in a logger_std_h crash reason, in the message of the
-  # `ArgumentError` its badarg normalizes to, and in user_drv's `Writer crashed (~p)`.
-  @closed_pipe_device_cause ~S|error_info: %{cause: {:device, :"The pipe is being closed.\r\n"}|
-  @closed_pipe_badarg_message "errors were found at the given arguments: unknown error: " <>
-                                ~S|'The pipe is being closed.\r\n'|
-  @closed_pipe_writer_crash ~S|Writer crashed ('The pipe is being closed.\r\n')|
+  # How Windows reports an OTP stdout write that failed at the OS level, such as
+  # a write to a pipe whose read end was closed (ERROR_NO_DATA). The BEAM turns
+  # the Windows error into an atom holding its system message text, which
+  # Windows translates into the user's language (`:"The pipe is being closed.\r\n"`,
+  # `:"Se está cerrando la canalización.\r\n"`), so the rules match the shape of
+  # a Windows system message (a sentence ending in `.\r\n`) rather than its text.
+  # The text appears inspected in a logger_std_h crash reason, in the message of
+  # the `ArgumentError` its badarg normalizes to, and in user_drv's
+  # `Writer crashed (~p)`.
+  @windows_device_cause ~r/error_info: %\{cause: \{:device, :"[^"]+\.\\r\\n"\}/u
+  @windows_device_badarg_message ~r/\Aerrors were found at the given arguments: unknown error: '[^']+\.\\r\\n'\z/u
+  @windows_device_writer_crash ~r/\AWriter crashed \('[^']+\.\\r\\n'\)\z/u
 
   @doc """
   Returns `true` when the event is known noise.
@@ -47,20 +51,23 @@ defmodule Trenino.SentryFilter do
       when Bandit cannot write a response because the client already closed
       the socket. Bandit itself stays silent about these; only
       `Sentry.PlugCapture` reports them.
-    * OTP's own stdout writers failing on Windows with the closed pipe error
-      `:"The pipe is being closed.\\r\\n"` (ERROR_NO_DATA). The Tauri desktop
-      wrapper exits shortly after asking the backend to shut down, closing the
+    * OTP's own stdout writers failing on Windows with an OS device error,
+      such as the closed pipe error `:"The pipe is being closed.\\r\\n"`
+      (ERROR_NO_DATA), in any language Windows reports it in. The Tauri
+      desktop wrapper exits shortly after asking the backend to shut down, closing the
       piped stdout while the BEAM is still stopping. One incident yields three
-      events, each matched on its OTP module and that exact device error: the
+      events, each matched on its OTP module and a Windows device error: the
       `:logger_std_h` handler GenServer stopping with `:write_failed` (culprit
       `:logger_std_h.*`), the `ArgumentError` from the badarg in its file
       control process (a `:logger_std_h` stack frame), and `user_drv` logging
-      `Writer crashed (...)` (logger metadata file `user_drv.erl`).
+      `Writer crashed (...)` (logger metadata file `user_drv.erl`). Trenino never
+      writes to these devices itself, so a Windows device error there is
+      always the OS handle failing.
   """
   @spec drop?(term()) :: boolean()
   def drop?(%Event{} = event) do
     uart_port_timeout?(event) or connection_aborted?(event) or
-      client_closed_transport?(event) or stdout_pipe_closed?(event)
+      client_closed_transport?(event) or stdout_device_failed?(event)
   end
 
   def drop?(_event), do: false
@@ -84,7 +91,7 @@ defmodule Trenino.SentryFilter do
 
   defp client_closed_transport?(_event), do: false
 
-  defp stdout_pipe_closed?(event) do
+  defp stdout_device_failed?(event) do
     logger_std_h_write_failed?(event) or logger_std_h_badarg?(event) or
       user_drv_writer_crashed?(event)
   end
@@ -93,7 +100,7 @@ defmodule Trenino.SentryFilter do
        when is_map(extra) do
     case crash_reason(extra) do
       "{:error, {:write_failed, " <> _ = reason ->
-        String.contains?(reason, @closed_pipe_device_cause)
+        Regex.match?(@windows_device_cause, reason)
 
       _other ->
         false
@@ -103,11 +110,12 @@ defmodule Trenino.SentryFilter do
   defp logger_std_h_write_failed?(_event), do: false
 
   defp logger_std_h_badarg?(%Event{
-         original_exception: %ArgumentError{message: @closed_pipe_badarg_message},
+         original_exception: %ArgumentError{message: message},
          exception: exceptions
        })
-       when is_list(exceptions) do
-    Enum.any?(exceptions, &logger_std_h_frame?/1)
+       when is_binary(message) and is_list(exceptions) do
+    Regex.match?(@windows_device_badarg_message, message) and
+      Enum.any?(exceptions, &logger_std_h_frame?/1)
   end
 
   defp logger_std_h_badarg?(_event), do: false
@@ -119,11 +127,16 @@ defmodule Trenino.SentryFilter do
   defp logger_std_h_frame?(_exception), do: false
 
   defp user_drv_writer_crashed?(%Event{extra: extra} = event) when is_map(extra) do
-    message_text(event.message) == @closed_pipe_writer_crash and
+    windows_device_writer_crash?(message_text(event.message)) and
       logger_metadata_file(extra) == "user_drv.erl"
   end
 
   defp user_drv_writer_crashed?(_event), do: false
+
+  defp windows_device_writer_crash?(text) when is_binary(text),
+    do: Regex.match?(@windows_device_writer_crash, text)
+
+  defp windows_device_writer_crash?(_text), do: false
 
   defp logger_metadata_file(extra) do
     with %{} = metadata <- Map.get(extra, :logger_metadata) || Map.get(extra, "logger_metadata"),
