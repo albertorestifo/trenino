@@ -302,7 +302,7 @@ defmodule Trenino.Train.NotchDesignTest do
       design = design!(notches(:br430_master_controller), "BR430 Master controller")
       url = NotchDesign.generator_url(design)
 
-      assert "https://albertorestifo.github.io/train-lever-generator/?" <> query = url
+      assert "https://trenino-server.fly.dev/notch-designer?" <> query = url
 
       assert URI.decode_query(query) == %{
                "positions" => "7",

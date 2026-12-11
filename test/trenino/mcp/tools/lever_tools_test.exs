@@ -155,7 +155,7 @@ defmodule Trenino.MCP.Tools.LeverToolsTest do
              ]
 
       # Neutral is the zero centre, so it holds harder
-      assert result.lever.notch_disk_url =~ "train-lever-generator/?positions=3&deep=2&smooth="
+      assert result.lever.notch_disk_url =~ "notch-designer?positions=3&deep=2&smooth="
 
       input = analog_input_fixture()
 

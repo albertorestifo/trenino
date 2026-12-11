@@ -1,7 +1,9 @@
 defmodule Trenino.Train.NotchDesign do
   @moduledoc """
-  Turns a calibrated lever's notches into a design for the train-lever notch
-  disk generator, and builds the link that opens the generator with it.
+  Turns a calibrated lever's notches into a design for the legacy lever's notch
+  disk, and builds the link that opens it in the notch designer on the Trenino
+  website (its Legacy lever tab reads the same link format as the old
+  train-lever generator, and checks the design the same way).
 
   The generator's simple view spreads 2 to 13 positions evenly over the
   lever's travel, and each position is one of three feels:
@@ -61,7 +63,7 @@ defmodule Trenino.Train.NotchDesign do
 
   @max_positions 13
   @min_positions 2
-  @default_generator_url "https://albertorestifo.github.io/train-lever-generator/"
+  @default_generator_url "https://trenino-server.fly.dev/notch-designer"
   @deep_name ~r/\b(emergency|off|idle|coast|neutral)\b/i
   # Deep fits up to this many positions
   @max_deep_positions 9

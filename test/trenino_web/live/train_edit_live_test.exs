@@ -709,7 +709,7 @@ defmodule TreninoWeb.TrainEditLiveTest do
       assert render(link) =~ "(opens in new tab)"
       [href] = link |> render() |> LazyHTML.from_fragment() |> LazyHTML.attribute("href")
 
-      assert "https://albertorestifo.github.io/train-lever-generator/?" <> query = href
+      assert "https://trenino-server.fly.dev/notch-designer?" <> query = href
       params = URI.decode_query(query)
       # Emergency, two-position ranges either side of Off (centred at 4 of 7), Power end stop
       assert params["positions"] == "7"

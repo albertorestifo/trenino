@@ -20,7 +20,7 @@ config :trenino, :firmware_version_requirement, nil
 
 # The train-lever notch disk generator. Calibrated levers link to it with
 # their notches prefilled (see Trenino.Train.NotchDesign).
-config :trenino, :notch_generator_url, "https://albertorestifo.github.io/train-lever-generator/"
+config :trenino, :notch_generator_url, "https://trenino-server.fly.dev/notch-designer"
 
 # Configures the endpoint
 config :trenino, TreninoWeb.Endpoint,
