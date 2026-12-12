@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- In the button setup, picking a value in the simulator browser (the check mark or
+  **Select This Path**) now selects it. Before, nothing happened, so SimRail buttons
+  could not be set up from the browser at all.
+- Switching a button from a keyboard key or sequence to a simulator value now clears
+  the old key and sequences, so it saves instead of failing.
+
 ## [0.9.6] - 2026-12-12
 
 ### Added
