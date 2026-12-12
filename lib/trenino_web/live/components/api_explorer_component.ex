@@ -763,13 +763,29 @@ defmodule TreninoWeb.ApiExplorerComponent do
     end
   end
 
+  # Train Sim World answers `%{"Values" => %{"ReturnValue" => n}}` for a function
+  # endpoint and `%{"Values" => %{"Value" => n}}` for a property.
   defp fetch_endpoint_value(client, path) do
     case Browse.get(client, path) do
-      {:ok, value} when is_number(value) -> Float.round(value / 1, 2)
-      {:ok, %{"value" => value}} when is_number(value) -> Float.round(value / 1, 2)
-      _ -> nil
+      {:ok, %{"Values" => values}} when is_map(values) ->
+        values |> response_number() |> round_value()
+
+      {:ok, value} ->
+        value |> response_number() |> round_value()
+
+      _ ->
+        nil
     end
   end
+
+  defp response_number(value) when is_number(value), do: value
+  defp response_number(%{"ReturnValue" => value}) when is_number(value), do: value
+  defp response_number(%{"Value" => value}) when is_number(value), do: value
+  defp response_number(%{"value" => value}) when is_number(value), do: value
+  defp response_number(_), do: nil
+
+  defp round_value(nil), do: nil
+  defp round_value(value), do: Float.round(value / 1, 2)
 
   # Lever endpoint detection
   # Standard TSW lever controls have these endpoints:

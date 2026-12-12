@@ -82,6 +82,7 @@ defmodule TreninoWeb.OutputBindingWizard do
     |> assign(:value_a, 0.0)
     |> assign(:value_b, nil)
     |> assign(:name, "")
+    |> assign(:save_error, nil)
     |> assign(:initialized, true)
   end
 
@@ -95,6 +96,7 @@ defmodule TreninoWeb.OutputBindingWizard do
     |> assign(:value_a, binding.value_a)
     |> assign(:value_b, binding.value_b)
     |> assign(:name, binding.name)
+    |> assign(:save_error, nil)
     |> assign(:initialized, true)
   end
 
@@ -128,6 +130,7 @@ defmodule TreninoWeb.OutputBindingWizard do
       |> maybe_update_value_a(params)
       |> maybe_update_value_b(params)
       |> maybe_update_name(params)
+      |> assign(:save_error, nil)
 
     {:noreply, socket}
   end
@@ -153,8 +156,10 @@ defmodule TreninoWeb.OutputBindingWizard do
         send(self(), {:output_binding_saved, binding})
         {:noreply, socket}
 
+      # A component's flash is not shown by the page, so the reason is rendered
+      # in the condition step itself.
       {:error, changeset} ->
-        {:noreply, put_flash(socket, :error, format_errors(changeset))}
+        {:noreply, assign(socket, :save_error, format_errors(changeset))}
     end
   end
 
@@ -335,6 +340,7 @@ defmodule TreninoWeb.OutputBindingWizard do
               value_a={@value_a}
               value_b={@value_b}
               name={@name}
+              save_error={@save_error}
               can_save={can_save?(assigns)}
             />
           </div>
@@ -497,6 +503,7 @@ defmodule TreninoWeb.OutputBindingWizard do
   attr :value_b, :float, default: nil
   attr :name, :string, required: true
   attr :can_save, :boolean, required: true
+  attr :save_error, :string, default: nil
 
   defp condition_panel(assigns) do
     selected_output = Enum.find(assigns.available_outputs, &(&1.id == assigns.selected_output_id))
@@ -614,6 +621,16 @@ defmodule TreninoWeb.OutputBindingWizard do
           </div>
         </div>
       </form>
+
+      <div
+        :if={@save_error}
+        id="output-binding-save-error"
+        role="alert"
+        class="alert alert-soft alert-error"
+      >
+        <.icon name="hero-exclamation-circle" class="w-5 h-5" />
+        <span>The binding could not be saved: {@save_error}</span>
+      </div>
 
       <div class="flex justify-between pt-4 border-t border-base-300">
         <button type="button" phx-click="back" phx-target={@myself} class="btn btn-ghost">

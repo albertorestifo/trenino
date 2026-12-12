@@ -84,7 +84,7 @@ defmodule Trenino.Train.ScriptTest do
       {:ok, _} = %Script{} |> Script.changeset(attrs) |> Repo.insert()
 
       {:error, changeset} = %Script{} |> Script.changeset(attrs) |> Repo.insert()
-      assert %{train_id: ["has already been taken"]} = errors_on(changeset)
+      assert %{name: ["is already used by another script on this train"]} = errors_on(changeset)
     end
   end
 end
