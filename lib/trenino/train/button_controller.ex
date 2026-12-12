@@ -138,7 +138,7 @@ defmodule Trenino.Train.ButtonController do
     state =
       case Train.get_active_train() do
         nil -> state
-        train -> load_bindings_for_train(state, train)
+        train -> state |> load_bindings_for_train(train) |> apply_cached_inputs()
       end
 
     {:ok, state}
@@ -176,8 +176,7 @@ defmodule Trenino.Train.ButtonController do
     Logger.info("[ButtonController] Train activated: #{train.name}")
     # Cancel active buttons from previous train
     state = cancel_all_active_buttons(state)
-    new_state = load_bindings_for_train(state, train)
-    {:noreply, new_state}
+    {:noreply, state |> load_bindings_for_train(train) |> apply_cached_inputs()}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -268,10 +267,15 @@ defmodule Trenino.Train.ButtonController do
   # A device resends its held switches on connect, which can reach
   # ConfigurationManager before this controller subscribes, and presses that
   # came in while no train was active were dropped. So the cache is applied
-  # when a port is first subscribed and whenever bindings load, inline so a
+  # when a port is first subscribed and when a train becomes active, inline so a
   # live update in the mailbox (older, or followed by a newer one) wins.
   # Only simple bindings: their press only sets a value, while a momentary,
   # sequence or keystroke press would act as if pressed just now.
+  # Not on a reload of the same train: the simulator may have been moved on
+  # purpose since, and saving a binding must not snap it back.
+  defp apply_cached_inputs(%State{} = state),
+    do: apply_cached_inputs(state, state.subscribed_ports)
+
   defp apply_cached_inputs(%State{} = state, ports) do
     for port <- ports, {pin, 1} <- cached_input_values(port), reduce: state do
       acc -> apply_held_press(acc, port, pin)
@@ -335,7 +339,6 @@ defmodule Trenino.Train.ButtonController do
     )
 
     %{state | active_train: train, binding_lookup: binding_lookup, last_sent_values: %{}}
-    |> apply_cached_inputs(state.subscribed_ports)
   end
 
   defp build_binding_info(%ButtonInputBinding{} = binding) do

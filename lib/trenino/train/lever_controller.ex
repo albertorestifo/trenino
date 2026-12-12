@@ -191,7 +191,7 @@ defmodule Trenino.Train.LeverController do
     state =
       case Train.get_active_train() do
         nil -> state
-        train -> load_bindings_for_train(state, train)
+        train -> state |> load_bindings_for_train(train) |> apply_cached_inputs()
       end
 
     {:ok, state}
@@ -234,7 +234,7 @@ defmodule Trenino.Train.LeverController do
 
   def handle_info({:train_changed, train}, %State{} = state) do
     Logger.info("[LeverController] Train activated: #{train.name}")
-    {:noreply, load_bindings_for_train(state, train)}
+    {:noreply, state |> load_bindings_for_train(train) |> apply_cached_inputs()}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -341,9 +341,14 @@ defmodule Trenino.Train.LeverController do
   # A device resends its levers' positions on connect, which can reach
   # ConfigurationManager before this controller subscribes, and values that
   # came in while no train was active were dropped. So the cache is applied
-  # when a port is first subscribed and whenever bindings load. Applied
+  # when a port is first subscribed and when a train becomes active. Applied
   # inline: a live update already in the mailbox is older than the cache or
   # followed by a newer one, so the last value applied is the latest.
+  # Not on a reload of the same train: the simulator may have been moved on
+  # purpose since, and saving a binding must not snap it back.
+  defp apply_cached_inputs(%State{} = state),
+    do: apply_cached_inputs(state, state.subscribed_ports)
+
   defp apply_cached_inputs(%State{} = state, ports) do
     for port <- ports, {pin, value} <- cached_input_values(port), reduce: state do
       acc -> apply_input_update(acc, port, pin, value)
@@ -409,7 +414,6 @@ defmodule Trenino.Train.LeverController do
         held: Map.take(state.held, lever_ids),
         positions: Map.take(state.positions, lever_ids)
     }
-    |> apply_cached_inputs(state.subscribed_ports)
   end
 
   # The control a sweep registers. TSW sweeps the control behind

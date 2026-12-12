@@ -923,6 +923,10 @@ defmodule Trenino.Train.ButtonControllerTest do
 
       assert state.last_sent_values[light.id] == 1.0
       refute Map.has_key?(state.active_buttons, door.id)
+
+      # Saving a binding reloads without re-sending the held switch.
+      ButtonController.reload_bindings()
+      assert ButtonController.get_state().last_sent_values == %{}
     end
   end
 
