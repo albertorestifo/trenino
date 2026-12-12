@@ -8,8 +8,8 @@ defmodule TreninoWeb.ComponentFlash do
   components run in the page's process, so `self()` is the page. The page
   handles it with `handle_info/2` and calls `put_flash/3` on its own socket.
 
-  Pages hosting a component that uses this must handle the message. Today that
-  is `TreninoWeb.TrainEditLive`.
+  Pages hosting a component that uses this must handle the message. Today those
+  are `TreninoWeb.TrainEditLive` and `TreninoWeb.ConfigurationEditLive`.
   """
 
   alias Phoenix.LiveView.Socket

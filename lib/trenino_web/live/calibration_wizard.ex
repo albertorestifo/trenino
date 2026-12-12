@@ -38,6 +38,7 @@ defmodule TreninoWeb.CalibrationWizard do
   alias Trenino.Hardware.Calibration.Session
   alias Trenino.Hardware.Input
   alias Trenino.Hardware.Input.Calibration
+  alias TreninoWeb.ComponentFlash
 
   @impl true
   def update(assigns, socket) do
@@ -51,14 +52,16 @@ defmodule TreninoWeb.CalibrationWizard do
         {:noreply, socket}
 
       {:error, :insufficient_samples} ->
-        {:noreply, put_flash(socket, :error, "Need more samples. Keep the input steady.")}
+        {:noreply,
+         ComponentFlash.put(socket, :error, "Need more samples. Keep the input steady.")}
 
       {:error, :insufficient_sweep_samples} ->
-        {:noreply, put_flash(socket, :error, "Need more movement. Sweep through the full range.")}
+        {:noreply,
+         ComponentFlash.put(socket, :error, "Need more movement. Sweep through the full range.")}
 
       {:error, :no_reading} ->
         {:noreply,
-         put_flash(
+         ComponentFlash.put(
            socket,
            :error,
            "No reading from the sensor yet. Move the lever, and check the sensor's cable."
@@ -68,7 +71,7 @@ defmodule TreninoWeb.CalibrationWizard do
         Logger.error("Calibration step could not advance: #{inspect(reason)}")
 
         {:noreply,
-         put_flash(
+         ComponentFlash.put(
            socket,
            :error,
            "This step could not continue. Cancel and start the calibration again."

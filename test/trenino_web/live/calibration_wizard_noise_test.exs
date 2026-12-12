@@ -327,4 +327,27 @@ defmodule TreninoWeb.CalibrationWizardNoiseTest do
     send(view.pid, {:sample_collected, state})
     refute has_element?(view, "#calibration-stalled")
   end
+
+  test "a step that cannot advance yet says why on the page", %{
+    conn: conn,
+    device: device,
+    input: input,
+    port: port
+  } do
+    # Firmware without the noise check goes straight from Start to the minimum.
+    view = open_wizard(conn, device, input, port, "3.4.0")
+
+    # Start the calibration, then try to move on before any sample has arrived.
+    view |> element("button[phx-click='advance_step']") |> render_click()
+    assert sync(input.id).current_step == :collecting_min
+
+    # The button is disabled without samples, so send its event directly.
+    view
+    |> with_target("[data-phx-component]:has(button[phx-click='advance_step'])")
+    |> render_click("advance_step", %{})
+
+    # The wizard hands the message to the page, which shows it one message later.
+    render(view)
+    assert has_element?(view, "#flash-error", "Need more samples. Keep the input steady.")
+  end
 end

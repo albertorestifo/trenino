@@ -1391,6 +1391,10 @@ defmodule TreninoWeb.ConfigurationEditLive do
     end
   end
 
+  # Messages the calibration wizard cannot show itself (see TreninoWeb.ComponentFlash).
+  def handle_info({:component_flash, kind, message}, socket),
+    do: {:noreply, put_flash(socket, kind, message)}
+
   def handle_info(_msg, socket), do: {:noreply, socket}
 
   defp mark_sensor_failed(socket, nil), do: socket
