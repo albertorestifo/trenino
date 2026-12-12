@@ -62,13 +62,14 @@ defmodule TreninoWeb.FirmwareLive do
   end
 
   # Dev mode only: the master build's manifest, fetched on mount and on demand.
-  defp fetch_master_build(%{assigns: %{dev_mode: false}} = socket), do: socket
-  defp fetch_master_build(%{assigns: %{fetching_master: true}} = socket), do: socket
+  defp fetch_master_build(socket, opts \\ [])
+  defp fetch_master_build(%{assigns: %{dev_mode: false}} = socket, _opts), do: socket
+  defp fetch_master_build(%{assigns: %{fetching_master: true}} = socket, _opts), do: socket
 
-  defp fetch_master_build(socket) do
+  defp fetch_master_build(socket, opts) do
     socket
     |> assign(fetching_master: true, master_error: nil)
-    |> start_async(:fetch_master, &MasterBuild.fetch/0)
+    |> start_async(:fetch_master, fn -> MasterBuild.fetch(opts) end)
   end
 
   # Listing ports runs the circuits_uart helper, which can block for up to 5s
@@ -121,6 +122,12 @@ defmodule TreninoWeb.FirmwareLive do
       {:ok, {:ok, upload_id}} ->
         if placeholder && placeholder.cancel?, do: Firmware.cancel_upload(upload_id)
         {:noreply, socket}
+
+      {:ok, {:error, {:master_download, :checksum_mismatch} = reason}} ->
+        {:noreply,
+         socket
+         |> upload_start_failed(port, origin, reason)
+         |> fetch_master_build(force: true)}
 
       {:ok, {:error, reason}} ->
         {:noreply, upload_start_failed(socket, port, origin, reason)}
@@ -451,7 +458,7 @@ defmodule TreninoWeb.FirmwareLive do
 
   @impl true
   def handle_event("fetch_master", _, socket) do
-    {:noreply, fetch_master_build(socket)}
+    {:noreply, fetch_master_build(socket, force: true)}
   end
 
   # The board comes from the device when it is known, or from the form when
@@ -480,8 +487,14 @@ defmodule TreninoWeb.FirmwareLive do
     :noproc,
     :not_published,
     :no_image_for_board,
-    :checksum_mismatch
+    :no_board_config,
+    :no_board
   ]
+
+  # Failures of a master build download are GitHub's or the network's.
+  defp log_upload_start_failure({:master_download, reason}) do
+    Logger.warning("Master firmware download failed: #{inspect(reason)}")
+  end
 
   defp log_upload_start_failure(reason) when reason in @device_unavailable_reasons do
     Logger.warning("Firmware upload could not start: #{inspect(reason)}")
@@ -544,7 +557,7 @@ defmodule TreninoWeb.FirmwareLive do
         device: captured_device(socket.assigns.nav_devices, port),
         status: :running,
         percent: 0,
-        message: "Downloading master build #{MasterBuild.short_commit(build)}...",
+        message: "Preparing master build #{MasterBuild.short_commit(build)}...",
         starting: true,
         cancel?: false
       }
@@ -563,13 +576,23 @@ defmodule TreninoWeb.FirmwareLive do
   defp check_master_image(nil, _environment), do: {:error, :not_published}
   defp check_master_image(_build, nil), do: {:error, :no_board}
 
-  defp check_master_image(%MasterBuild{images: images}, environment) do
-    if Map.has_key?(images, environment), do: :ok, else: {:error, :no_image_for_board}
+  defp check_master_image(%MasterBuild{} = build, environment) do
+    cond do
+      not Map.has_key?(build.images, environment) -> {:error, :no_image_for_board}
+      not board_config_known?(environment) -> {:error, :no_board_config}
+      true -> :ok
+    end
   end
 
+  # How to flash a board (protocol, speed, 1200bps touch) comes from the
+  # release manifests the app has fetched, not from the master build.
+  defp board_config_known?(environment),
+    do: match?({:ok, _}, DeviceRegistry.get_device_config(environment))
+
   defp download_master_and_start(build, port, environment) do
-    with {:ok, path} <- MasterBuild.download(build, environment) do
-      Firmware.start_upload_from_path(port, environment, path)
+    case MasterBuild.download(build, environment) do
+      {:ok, path} -> Firmware.start_upload_from_path(port, environment, path)
+      {:error, reason} -> {:error, {:master_download, reason}}
     end
   end
 
@@ -626,9 +649,14 @@ defmodule TreninoWeb.FirmwareLive do
 
   defp start_error_message(:no_board), do: "Choose the board first."
 
-  defp start_error_message(reason)
-       when reason in [:not_published, :no_image_for_board, :checksum_mismatch],
-       do: MasterBuild.error_message(reason)
+  defp start_error_message(:no_board_config),
+    do:
+      "The app doesn't know how to flash this board yet. Click Check for Updates, then try again."
+
+  defp start_error_message({:master_download, reason}), do: MasterBuild.error_message(reason)
+
+  defp start_error_message(reason) when reason in [:not_published, :no_image_for_board],
+    do: MasterBuild.error_message(reason)
 
   defp start_error_message(_reason),
     do: "The upload could not start. Check that the device is still connected, then try again."
@@ -1117,13 +1145,20 @@ defmodule TreninoWeb.FirmwareLive do
       if assigns.build do
         assigns.build.images
         |> Map.values()
+        |> Enum.filter(&board_config_known?(&1.environment))
         |> Enum.map(&{&1.display_name, &1.environment})
         |> Enum.sort()
       else
         []
       end
 
-    assigns = assign(assigns, :board_options, board_options)
+    assigns =
+      assigns
+      |> assign(:board_options, board_options)
+      |> assign(
+        :compatible,
+        assigns.build == nil or Compatibility.compatible?(assigns.build.version)
+      )
 
     ~H"""
     <section
@@ -1172,6 +1207,10 @@ defmodule TreninoWeb.FirmwareLive do
             built {Calendar.strftime(@build.build_date, "%B %d, %H:%M UTC")}
           </span>
         </p>
+        <p :if={not @compatible} id="master-incompatible" class="text-xs text-warning mt-2">
+          v{@build.version} is outside the firmware range this app supports, so the device
+          may not work with it.
+        </p>
 
         <p :if={@devices == []} class="text-sm text-muted mt-4">
           Connect a device to flash it.
@@ -1210,6 +1249,7 @@ defmodule TreninoWeb.FirmwareLive do
       assigns
       |> assign(:board_name, board && DeviceUpdate.board_name(board))
       |> assign(:has_image, is_binary(board) and Map.has_key?(assigns.build.images, board))
+      |> assign(:board_config, is_binary(board) and board_config_known?(board))
 
     ~H"""
     <div id={"master-device-#{@device.port}"} class="p-4">
@@ -1234,7 +1274,7 @@ defmodule TreninoWeb.FirmwareLive do
               >
                 Cancel
               </button>
-            <% @has_image -> %>
+            <% @has_image and @board_config -> %>
               <button
                 phx-click="flash_master"
                 phx-value-port={@device.port}
@@ -1242,6 +1282,8 @@ defmodule TreninoWeb.FirmwareLive do
               >
                 Flash master {MasterBuild.short_commit(@build)}
               </button>
+            <% @has_image -> %>
+              <.status_chip kind={:warn} label="Check for Updates first" />
             <% @board_name -> %>
               <.status_chip kind={:warn} label="No master image for this board" />
             <% true -> %>

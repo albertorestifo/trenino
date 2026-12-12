@@ -59,9 +59,37 @@ defmodule Trenino.Firmware.MasterBuild do
           | {:http_error, integer()}
           | term()
 
-  @doc "Fetches the newest master build's manifest from GitHub."
-  @spec fetch() :: {:ok, t()} | {:error, error()}
-  def fetch do
+  # A fetched build is reused for this long unless a fetch is forced, so
+  # opening the Firmware page often stays within GitHub's unauthenticated
+  # rate limit (60 requests an hour).
+  @cache_ttl_ms :timer.minutes(5)
+  @cache_key {__MODULE__, :fetched}
+
+  @doc """
+  The newest master build's manifest from GitHub. Reuses one fetched in the
+  last few minutes unless `force: true`.
+  """
+  @spec fetch(keyword()) :: {:ok, t()} | {:error, error()}
+  def fetch(opts \\ []) do
+    now = System.monotonic_time(:millisecond)
+
+    case :persistent_term.get(@cache_key, nil) do
+      {%__MODULE__{} = build, at} when now - at < @cache_ttl_ms ->
+        if Keyword.get(opts, :force, false), do: fetch_and_cache(now), else: {:ok, build}
+
+      _ ->
+        fetch_and_cache(now)
+    end
+  end
+
+  defp fetch_and_cache(now) do
+    with {:ok, build} <- fetch_from_github() do
+      :persistent_term.put(@cache_key, {build, now})
+      {:ok, build}
+    end
+  end
+
+  defp fetch_from_github do
     with {:ok, release} <- get_json(@release_url, github_headers()),
          {:ok, asset_urls} <- asset_urls(release),
          {:ok, manifest_url} <- Map.fetch(asset_urls, @manifest_name) |> or_error(:not_published),
@@ -114,16 +142,29 @@ defmodule Trenino.Firmware.MasterBuild do
   @doc "A message for the user about a failed fetch or download."
   @spec error_message(error()) :: String.t()
   def error_message(:not_published),
-    do: "No master build has been published yet. The firmware's nightly workflow publishes one."
+    do:
+      "No master build is published right now. If the firmware's nightly workflow is " <>
+        "publishing one, fetch again in a minute."
 
   def error_message(:invalid_manifest), do: "The master build's manifest could not be read."
 
   def error_message(:no_image_for_board), do: "The master build has no image for this board."
 
   def error_message(:checksum_mismatch),
-    do: "The master build is being replaced by a newer one. Fetch it again in a minute."
+    do:
+      "The download did not match the master build this page shows: master has moved on, " <>
+        "or the nightly workflow is replacing it. Fetching the newest build; flash again."
+
+  def error_message({:http_error, 403}),
+    do: "GitHub refused the request (HTTP 403), probably its rate limit. Try again later."
+
+  def error_message({:http_error, 404}),
+    do: "The master build's file is missing, probably being replaced. Fetch again in a minute."
 
   def error_message({:http_error, status}), do: "GitHub answered with HTTP #{status}."
+
+  def error_message({:cache_dir_error, reason}),
+    do: "Could not write to the firmware cache (#{inspect(reason)})."
 
   def error_message(_reason),
     do: "Could not reach GitHub. Check your internet connection and try again."

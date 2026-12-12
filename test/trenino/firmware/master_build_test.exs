@@ -5,6 +5,11 @@ defmodule Trenino.Firmware.MasterBuildTest do
 
   setup :set_mimic_global
 
+  setup do
+    :persistent_term.erase({MasterBuild, :fetched})
+    on_exit(fn -> :persistent_term.erase({MasterBuild, :fetched}) end)
+  end
+
   @commit String.duplicate("ab12cd34", 5)
   @release_url "https://api.github.com/repos/albertorestifo/trenino_firmware/releases/tags/nightly"
   @manifest_url "https://example.com/nightly.json"
@@ -79,7 +84,7 @@ defmodule Trenino.Firmware.MasterBuildTest do
 
   defp build do
     stub_github(manifest())
-    {:ok, build} = MasterBuild.fetch()
+    {:ok, build} = MasterBuild.fetch(force: true)
     build
   end
 
@@ -95,6 +100,17 @@ defmodule Trenino.Firmware.MasterBuildTest do
       assert build.build_date == ~U[2026-12-12 10:05:00Z]
       assert Map.keys(build.images) == ["uno"]
       assert build.images["uno"].download_url == @uno_url
+    end
+
+    test "reuses a recent fetch unless forced" do
+      stub_github(manifest())
+      assert {:ok, build} = MasterBuild.fetch()
+
+      stub(Req, :get, fn _url, _opts -> flunk("fetched again") end)
+      assert {:ok, ^build} = MasterBuild.fetch()
+
+      stub_github(manifest(%{"version" => "3.7.0"}))
+      assert {:ok, %MasterBuild{version: "3.7.0"}} = MasterBuild.fetch(force: true)
     end
 
     test "reports a missing nightly release as not published" do
