@@ -346,8 +346,6 @@ defmodule TreninoWeb.CalibrationWizardNoiseTest do
     |> with_target("[data-phx-component]:has(button[phx-click='advance_step'])")
     |> render_click("advance_step", %{})
 
-    # The wizard hands the message to the page, which shows it one message later.
-    render(view)
     assert has_element?(view, "#flash-error", "Need more samples. Keep the input steady.")
   end
 end

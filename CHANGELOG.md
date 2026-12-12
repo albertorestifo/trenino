@@ -26,9 +26,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Saving a script with a name already used on its train now marks the name field.
   Before, the form asked you to fix highlighted fields but highlighted none.
 - Errors in the input calibration, button setup, lever setup and sequence screens are
-  now shown, for example "Need more movement" while calibrating an input, "Controller
-  disconnected" while mapping lever positions, or a button binding that could not be
-  saved. Before, they were dropped without a word. Testing a sequence now also says
+  now shown, for example "This step could not continue" while calibrating an input,
+  "Controller disconnected" while mapping lever positions, or a button binding that
+  could not be saved. Before, they were dropped without a word. Testing a sequence now also says
   that the sequence is being tested.
 
 ## [0.9.5] - 2026-12-04
