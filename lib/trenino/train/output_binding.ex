@@ -86,7 +86,10 @@ defmodule Trenino.Train.OutputBinding do
     |> round_float_fields([:value_a, :value_b])
     |> foreign_key_constraint(:train_id)
     |> foreign_key_constraint(:output_id)
-    |> unique_constraint([:train_id, :output_id])
+    |> unique_constraint([:train_id, :output_id],
+      error_key: :output_id,
+      message: "already has a binding on this train; choose another output"
+    )
   end
 
   @boolean_operators [:eq_true, :eq_false]

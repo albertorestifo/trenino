@@ -785,7 +785,8 @@ defmodule TreninoWeb.ApiExplorerComponent do
   defp response_number(_), do: nil
 
   defp round_value(nil), do: nil
-  defp round_value(value), do: Float.round(value / 1, 2)
+  # Adding +0.0 turns a rounded -0.0 into 0.0, so the wizard never shows "-0.0".
+  defp round_value(value), do: Float.round(value / 1, 2) + 0.0
 
   # Lever endpoint detection
   # Standard TSW lever controls have these endpoints:

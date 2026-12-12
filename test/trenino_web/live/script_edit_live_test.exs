@@ -223,14 +223,20 @@ defmodule TreninoWeb.ScriptEditLiveTest do
       assert render(view) =~ "No log output yet"
 
       expect(ScriptRunner, :run_script, fn ^script_id -> :ok end)
-      # The runner keeps the newest line first.
-      stub(ScriptRunner, :get_script_log, fn ^script_id -> ["[error] boom", "hello"] end)
 
       assert view |> element("button[phx-click='run_now']") |> render_click() =~
                "Script triggered"
 
-      # The console refreshes on its own a moment later.
-      send(view.pid, :refresh_log)
+      # The console refreshes on its own a moment later: wait for that read,
+      # then for the page to process it.
+      test_pid = self()
+
+      stub(ScriptRunner, :get_script_log, fn ^script_id ->
+        send(test_pid, :log_read)
+        ["[error] boom", "hello"]
+      end)
+
+      assert_receive :log_read, 2000
 
       lines =
         view

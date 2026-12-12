@@ -274,7 +274,8 @@ defmodule TreninoWeb.OutputBindingWizardTest do
   test "a save the database refuses keeps the wizard open with the reason", %{
     conn: conn,
     train: train,
-    brake: brake
+    brake: brake,
+    unnamed: unnamed
   } do
     {:ok, _} =
       TrainContext.create_output_binding(train.id, %{
@@ -290,16 +291,38 @@ defmodule TreninoWeb.OutputBindingWizardTest do
     choose_led(view)
     condition(view, %{"name" => "Duplicate", "operator" => "eq_true"})
 
-    reject(OutputController, :reload_bindings, 0)
+    test_pid = self()
+    stub(OutputController, :reload_bindings, fn -> send(test_pid, :reloaded) end)
     save_button(view) |> render_click()
 
+    refute_received :reloaded
     assert has_element?(view, "#output-binding-condition-form")
-    assert has_element?(view, "#output-binding-save-error", "has already been taken")
+
+    assert has_element?(
+             view,
+             "#output-binding-save-error",
+             "output_id: already has a binding on this train; choose another output"
+           )
+
     assert [%OutputBinding{name: "Existing"}] = TrainContext.list_output_bindings(train.id)
 
     # Editing the condition clears the stale reason.
     condition(view, %{"name" => "Duplicate 2"})
     refute has_element?(view, "#output-binding-save-error")
+
+    # So does going back for another output, the fix the reason asks for.
+    save_button(view) |> render_click()
+    assert has_element?(view, "#output-binding-save-error")
+    view |> element("button[phx-click='back']") |> render_click()
+    view |> element("button[phx-click='back']") |> render_click()
+    choose_output(view, unnamed)
+    choose_led(view)
+    refute has_element?(view, "#output-binding-save-error")
+
+    refute_received :reloaded
+    save_button(view) |> render_click()
+    assert_received :reloaded
+    assert length(TrainContext.list_output_bindings(train.id)) == 2
   end
 
   test "the close button and the explorer's close both cancel", %{conn: conn, train: train} do

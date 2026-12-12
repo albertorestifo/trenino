@@ -493,13 +493,14 @@ defmodule TreninoWeb.ApiExplorerComponentTest do
       view |> element("button", "Use This Endpoint") |> render_click()
       assert_receive {:to_parent, {:api_explorer_button_detected, detection}}
 
-      assert detection == %{
+      # -0.004 rounds to 0.0, never -0.0.
+      assert %{
                node_path: @horn,
                endpoint: "#{@horn}.InputValue",
-               suggested_off: 0.0,
+               suggested_off: +0.0,
                suggested_on: 1.01,
                has_min_max: true
-             }
+             } = detection
     end
 
     test "falls back to 0 and 1 without a range", %{conn: conn} do

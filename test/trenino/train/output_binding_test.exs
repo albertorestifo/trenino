@@ -292,7 +292,8 @@ defmodule Trenino.Train.OutputBindingTest do
         |> OutputBinding.changeset(Map.put(attrs, :name, "Different Name"))
         |> Repo.insert()
 
-      assert %{train_id: ["has already been taken"]} = errors_on(changeset)
+      assert %{output_id: ["already has a binding on this train; choose another output"]} =
+               errors_on(changeset)
     end
 
     test "allows same output for different trains", %{output: output, train: train} do

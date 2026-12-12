@@ -108,6 +108,7 @@ defmodule TreninoWeb.OutputBindingWizard do
       socket
       |> assign(:selected_output_id, output_id)
       |> assign(:wizard_step, :select_type)
+      |> assign(:save_error, nil)
 
     {:noreply, socket}
   end
