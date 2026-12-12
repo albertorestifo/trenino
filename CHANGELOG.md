@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.9.6] - 2026-12-12
+
 ### Added
 
 - With firmware 3.7.0 or later, a controller reports the state of switches and levers
@@ -40,7 +42,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   on macOS, `%LOCALAPPDATA%\Trenino\Cache` on Windows, `~/.cache/trenino` on Linux)
   instead of a folder that each app update replaced, so it was downloaded again after
   every update.
-
 - SimRail with the TreninoBridge mod no longer fails to start after a SimRail update.
   TreninoInteropGuard locked a file that MelonLoader has to replace after each game
   update, so MelonLoader stopped and the game closed on start.
@@ -63,6 +64,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   "Controller disconnected" while mapping lever positions, or a button binding that
   could not be saved. Before, they were dropped without a word. Testing a sequence now also says
   that the sequence is being tested.
+
+### Security
+
+- Updated Phoenix, Phoenix LiveView, HPAX and Decimal to versions that fix known
+  vulnerabilities.
 
 ## [0.9.5] - 2026-12-04
 
