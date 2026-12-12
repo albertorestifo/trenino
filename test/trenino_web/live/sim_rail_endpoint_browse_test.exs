@@ -167,6 +167,44 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
       assert_test_step(view)
     end
 
+    test "a sequence binding switched to a picked path saves as a simulator binding", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, device} = Hardware.create_device(%{name: "Buttons"})
+
+      {:ok, input} =
+        Hardware.create_input(device.id, %{pin: 5, input_type: :button, debounce: 20})
+
+      {:ok, on_seq} = TrainContext.create_sequence(train.id, %{name: "On"})
+      {:ok, off_seq} = TrainContext.create_sequence(train.id, %{name: "Off"})
+
+      {:ok, _} =
+        TrainContext.create_button_binding(element.id, input.id, %{
+          mode: :sequence,
+          hardware_type: :latching,
+          on_sequence_id: on_seq.id,
+          off_sequence_id: off_seq.id
+        })
+
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      render(view)
+      view |> element("#configure-element-#{element.id}") |> render_click()
+      # The existing binding opens on the test step; back leads to the type choice.
+      view |> element("button[phx-click='back_to_browsing']") |> render_click()
+
+      browse_to_drive_handle(view, element, false)
+      select_drive_handle(view)
+      view |> element("button[phx-click='save_button_config']") |> render_click()
+
+      assert {:ok, binding} = TrainContext.get_button_binding(element.id)
+      assert binding.mode == :simple
+      assert binding.endpoint == "Physics_Input_General.drive_handle"
+      assert binding.on_sequence_id == nil
+      assert binding.off_sequence_id == nil
+    end
+
     test "a newly picked path starts value detection over", %{
       conn: conn,
       train: train,

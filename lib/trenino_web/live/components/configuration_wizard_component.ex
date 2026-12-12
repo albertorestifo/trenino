@@ -100,6 +100,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     off_value = detection[:suggested_off] || socket.assigns.off_value
 
     socket
+    |> leave_keystroke_and_sequence_modes()
     |> assign(:detected_endpoints, detection)
     |> assign(:on_value, on_value)
     |> assign(:off_value, off_value)
@@ -123,14 +124,9 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
       send(self(), :stop_value_polling)
     end
 
-    binding_mode =
-      if socket.assigns.binding_mode in [:keystroke, :sequence],
-        do: :simple,
-        else: socket.assigns.binding_mode
-
     socket
+    |> leave_keystroke_and_sequence_modes()
     |> assign(:detected_endpoints, %{endpoint: path})
-    |> assign(:binding_mode, binding_mode)
     |> assign(:value_detection_status, :idle)
     |> assign(:detected_off_value, nil)
     |> assign(:detected_on_value, nil)
@@ -150,6 +146,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     off_value = change[:previous_value] || socket.assigns.off_value
 
     socket
+    |> leave_keystroke_and_sequence_modes()
     |> assign(:detected_endpoints, %{endpoint: change.endpoint})
     |> assign(:on_value, Float.round(on_value * 1.0, 2))
     |> assign(:off_value, Float.round(off_value * 1.0, 2))
@@ -166,6 +163,19 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
   end
 
   defp handle_explorer_event(_assigns, socket), do: socket
+
+  # Their key and sequences go too: the binding rejects sequences outside sequence mode.
+  defp leave_keystroke_and_sequence_modes(%{assigns: %{binding_mode: mode}} = socket)
+       when mode in [:keystroke, :sequence] do
+    assign(socket,
+      binding_mode: :simple,
+      keystroke: nil,
+      on_sequence_id: nil,
+      off_sequence_id: nil
+    )
+  end
+
+  defp leave_keystroke_and_sequence_modes(socket), do: socket
 
   defp initialize_wizard(socket, element, _mode) do
     train_id = get_train_id(element)
