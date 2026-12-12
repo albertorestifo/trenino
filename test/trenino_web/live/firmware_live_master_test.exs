@@ -58,7 +58,7 @@ defmodule TreninoWeb.FirmwareLiveMasterTest do
   end
 
   describe "outside dev mode" do
-    test "is off in any Mix environment but dev" do
+    test "is off in the test environment (only dev turns it on)" do
       refute Trenino.DevMode.enabled?()
     end
 
