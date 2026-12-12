@@ -39,6 +39,7 @@ defmodule TreninoWeb.LeverSetupWizard do
   alias Trenino.Train.Element
   alias Trenino.Train.LeverSetup
   alias Trenino.Train.NotchDesign
+  alias TreninoWeb.ComponentFlash
   alias TreninoWeb.LeverVisualization
 
   # Steps for new lever setup (includes explanation step)
@@ -553,10 +554,11 @@ defmodule TreninoWeb.LeverSetupWizard do
           {:noreply, socket}
 
         {:error, :no_samples} ->
-          {:noreply, put_flash(socket, :error, "No samples collected. Move the lever first.")}
+          {:noreply,
+           ComponentFlash.put(socket, :error, "No samples collected. Move the lever first.")}
 
         {:error, :no_range_detected} ->
-          {:noreply, put_flash(socket, :error, "No range detected. Move the lever.")}
+          {:noreply, ComponentFlash.put(socket, :error, "No range detected. Move the lever.")}
 
         {:error, reason}
         when reason in [
@@ -565,13 +567,14 @@ defmodule TreninoWeb.LeverSetupWizard do
                :inside_dead_zone,
                :past_next_position
              ] ->
-          {:noreply, put_flash(socket, :error, wall_error(socket.assigns.mapping_state, reason))}
+          {:noreply,
+           ComponentFlash.put(socket, :error, wall_error(socket.assigns.mapping_state, reason))}
 
         {:error, reason} ->
           Logger.error("Notch capture failed: #{inspect(reason)}")
 
           {:noreply,
-           put_flash(
+           ComponentFlash.put(
              socket,
              :error,
              "This position could not be captured. Move the lever through the notch and try again."
@@ -624,13 +627,13 @@ defmodule TreninoWeb.LeverSetupWizard do
           {:noreply, socket}
 
         {:error, :incomplete_ranges} ->
-          {:noreply, put_flash(socket, :error, "Capture every notch before saving.")}
+          {:noreply, ComponentFlash.put(socket, :error, "Capture every notch before saving.")}
 
         {:error, reason} ->
           Logger.error("Saving notch mapping failed: #{inspect(reason)}")
 
           {:noreply,
-           put_flash(
+           ComponentFlash.put(
              socket,
              :error,
              "The lever mapping could not be saved. Try again; if it keeps failing, restart the setup."
@@ -853,20 +856,24 @@ defmodule TreninoWeb.LeverSetupWizard do
       start_mapping_session(socket, lever_config, selected_input, port)
     else
       {:config, nil} ->
-        put_flash(
+        ComponentFlash.put(
           socket,
           :error,
           "This lever has no calibration yet. Go back and run auto-calibration first."
         )
 
       {:input, nil} ->
-        put_flash(socket, :error, "No hardware input is selected. Go back and pick one.")
+        ComponentFlash.put(socket, :error, "No hardware input is selected. Go back and pick one.")
 
       {:port, nil} ->
-        put_flash(socket, :error, "Controller disconnected. Check the USB cable and reconnect.")
+        ComponentFlash.put(
+          socket,
+          :error,
+          "Controller disconnected. Check the USB cable and reconnect."
+        )
 
       {:calibration, nil} ->
-        put_flash(
+        ComponentFlash.put(
           socket,
           :error,
           "This input is not calibrated. Calibrate it on the Devices page first."
@@ -875,7 +882,7 @@ defmodule TreninoWeb.LeverSetupWizard do
       {:error, reason} ->
         Logger.error("Binding input to lever failed: #{inspect(reason)}")
 
-        put_flash(
+        ComponentFlash.put(
           socket,
           :error,
           "The input could not be linked to this lever. Try again; if it keeps failing, reload the page."
@@ -904,7 +911,7 @@ defmodule TreninoWeb.LeverSetupWizard do
       {:error, reason} ->
         Logger.error("Starting notch mapping failed: #{inspect(reason)}")
 
-        put_flash(
+        ComponentFlash.put(
           socket,
           :error,
           "Position mapping could not start. Close the setup and open it again."

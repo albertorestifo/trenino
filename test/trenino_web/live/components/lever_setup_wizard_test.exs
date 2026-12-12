@@ -701,6 +701,54 @@ defmodule TreninoWeb.LeverSetupWizardTest do
       assert render(view) =~ "Map Hardware Positions"
     end
 
+    test "a disconnected controller is reported on the page", %{
+      conn: conn,
+      train: train,
+      element: element,
+      lever_config: lever_config
+    } do
+      stub(SerialConnection, :list_devices, fn -> [] end)
+
+      {:ok, view, _html} =
+        live(conn, "/trains/#{train.id}?lever=#{element.id}&step=map_notches")
+
+      # The wizard hands the message to the page, which shows it one message later.
+      render(view)
+
+      assert has_element?(
+               view,
+               "#flash-error",
+               "Controller disconnected. Check the USB cable and reconnect."
+             )
+
+      assert NotchMappingSession.whereis(lever_config.id) == nil
+    end
+
+    test "a capture with no samples says to move the lever", %{
+      conn: conn,
+      train: train,
+      element: element,
+      lever_config: lever_config
+    } do
+      {:ok, view, _html} =
+        live(conn, "/trains/#{train.id}?lever=#{element.id}&step=map_notches")
+
+      render(view)
+      pid = NotchMappingSession.whereis(lever_config.id)
+      :ok = NotchMappingSession.start_capturing(pid)
+      render(view)
+      render(view)
+
+      # The Capture button stays disabled without samples, so send its event directly.
+      view
+      |> with_target("[data-phx-component]:has(button[phx-click='capture_range'])")
+      |> render_click("capture_range", %{})
+
+      render(view)
+
+      assert has_element?(view, "#flash-error", "No samples collected. Move the lever first.")
+    end
+
     test "set_direction reaches the session and re-renders the manual state", %{
       conn: conn,
       train: train,

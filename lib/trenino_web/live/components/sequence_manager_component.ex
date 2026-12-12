@@ -15,6 +15,7 @@ defmodule TreninoWeb.SequenceManagerComponent do
   import TreninoWeb.SharedComponents
 
   alias Trenino.Train, as: TrainContext
+  alias TreninoWeb.ComponentFlash
 
   @impl true
   def mount(socket) do
@@ -278,7 +279,7 @@ defmodule TreninoWeb.SequenceManagerComponent do
         {:noreply, run_sequence_test(socket, sequence)}
 
       {:error, _} ->
-        {:noreply, put_flash(socket, :error, "Could not find sequence")}
+        {:noreply, ComponentFlash.put(socket, :error, "Could not find sequence")}
     end
   end
 
@@ -287,14 +288,14 @@ defmodule TreninoWeb.SequenceManagerComponent do
 
     cond do
       Enum.empty?(commands) ->
-        put_flash(socket, :error, "Sequence has no commands to test")
+        ComponentFlash.put(socket, :error, "Sequence has no commands to test")
 
       is_nil(socket.assigns.client) ->
-        put_flash(socket, :error, "Connect the simulator to test a sequence.")
+        ComponentFlash.put(socket, :error, "Connect the simulator to test a sequence.")
 
       true ->
         spawn(fn -> execute_test_sequence(commands) end)
-        put_flash(socket, :info, "Testing sequence: #{sequence.name}")
+        ComponentFlash.put(socket, :info, "Testing sequence: #{sequence.name}")
     end
   end
 

@@ -25,6 +25,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A script link that names the wrong train no longer opens the script under that train.
 - Saving a script with a name already used on its train now marks the name field.
   Before, the form asked you to fix highlighted fields but highlighted none.
+- Errors in the button setup, lever setup and sequence screens are shown again, for
+  example "Controller disconnected" while mapping lever positions, or a button binding
+  that could not be saved. Before, they were dropped without a word. Testing a
+  sequence also confirms that it started.
 
 ## [0.9.5] - 2026-12-04
 

@@ -34,6 +34,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
   alias Trenino.Simulator.ControlDetectionSession
   alias Trenino.Train
   alias Trenino.Train.Element
+  alias TreninoWeb.ComponentFlash
 
   @impl true
   def update(%{element: %Element{} = element, mode: mode} = assigns, socket) do
@@ -493,7 +494,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
         {:noreply, socket}
 
       {:error, changeset} ->
-        {:noreply, put_flash(socket, :error, format_errors(changeset))}
+        {:noreply, ComponentFlash.put(socket, :error, format_errors(changeset))}
     end
   end
 

@@ -1359,6 +1359,10 @@ defmodule TreninoWeb.TrainEditLive do
      assign(socket, :gauge_binding_count, length(TrainContext.list_gauge_bindings(train_id)))}
   end
 
+  # Messages the train's wizards cannot show themselves (see TreninoWeb.ComponentFlash).
+  def handle_info({:component_flash, kind, message}, socket),
+    do: {:noreply, put_flash(socket, kind, message)}
+
   def handle_info(_msg, socket), do: {:noreply, socket}
 
   # Private functions
