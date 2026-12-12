@@ -821,7 +821,7 @@ defmodule TreninoWeb.TrainEditLive do
          socket
          |> assign(:show_auto_detect, false)
          |> assign(:auto_detect_status, nil)
-         |> assign(:config_wizard_event, {:auto_detect_result, change})}
+         |> deliver_to_config_wizard({:auto_detect_result, change})}
 
       true ->
         # Try forwarding to EndpointSelectorComponent (used by SequenceManagerComponent)
@@ -922,7 +922,7 @@ defmodule TreninoWeb.TrainEditLive do
         {:noreply, assign(socket, :lever_setup_event, {:select, field, path})}
 
       socket.assigns.show_config_wizard ->
-        {:noreply, assign(socket, :config_wizard_event, {:select, field, path})}
+        {:noreply, deliver_to_config_wizard(socket, {:select, field, path})}
 
       socket.assigns.show_output_wizard ->
         {:noreply, assign(socket, :output_wizard_event, {:select, field, path})}
@@ -1006,9 +1006,14 @@ defmodule TreninoWeb.TrainEditLive do
   end
 
   @impl true
+  def handle_info(:config_wizard_event_delivered, socket) do
+    {:noreply, assign(socket, :config_wizard_event, nil)}
+  end
+
+  @impl true
   def handle_info({:api_explorer_button_detected, detection}, socket) do
     if socket.assigns.show_config_wizard do
-      {:noreply, assign(socket, :config_wizard_event, {:button_detected, detection})}
+      {:noreply, deliver_to_config_wizard(socket, {:button_detected, detection})}
     else
       # Forward to EndpointSelectorComponent (used by SequenceManagerComponent)
       # Convert button detection to a select event with the endpoint path
@@ -1535,6 +1540,16 @@ defmodule TreninoWeb.TrainEditLive do
       {:error, _} ->
         {:noreply, socket}
     end
+  end
+
+  # Explorer results that move the button wizard on are delivered once: the
+  # wizard applies the event in this render, then it is cleared. Left in
+  # config_wizard_event, they were applied again whenever the wizard's other
+  # assigns changed (a new client), undoing what the user did since: going back,
+  # or choosing a keystroke or sequences.
+  defp deliver_to_config_wizard(socket, event) do
+    send(self(), :config_wizard_event_delivered)
+    assign(socket, :config_wizard_event, event)
   end
 
   defp open_button_config_wizard(socket, element_id) do

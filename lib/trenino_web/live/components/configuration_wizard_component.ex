@@ -100,6 +100,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     off_value = detection[:suggested_off] || socket.assigns.off_value
 
     socket
+    |> leave_keystroke_and_sequence_modes()
     |> assign(:detected_endpoints, detection)
     |> assign(:on_value, on_value)
     |> assign(:off_value, off_value)
@@ -114,11 +115,22 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     |> assign(:explorer_event, nil)
   end
 
-  defp handle_explorer_event(%{explorer_event: {:select, field, path}}, socket) do
-    manual_selections = Map.put(socket.assigns.manual_selections, field, path)
+  # A path picked in the explorer (its list or "Select This Path") becomes the
+  # button's endpoint. SimRail offers no detection card, so this is its only way on.
+  # Value detection belongs to the previous endpoint, so it starts over; a keystroke
+  # or sequence mode left from the type step would hide and drop the endpoint.
+  defp handle_explorer_event(%{explorer_event: {:select, _field, path}}, socket) do
+    if socket.assigns.value_detection_status in [:waiting, :detected] do
+      send(self(), :stop_value_polling)
+    end
 
     socket
-    |> assign(:manual_selections, manual_selections)
+    |> leave_keystroke_and_sequence_modes()
+    |> assign(:detected_endpoints, %{endpoint: path})
+    |> assign(:value_detection_status, :idle)
+    |> assign(:detected_off_value, nil)
+    |> assign(:detected_on_value, nil)
+    |> assign(:wizard_step, :testing)
     |> check_mapping_complete()
     |> assign(:explorer_event, nil)
   end
@@ -134,6 +146,7 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     off_value = change[:previous_value] || socket.assigns.off_value
 
     socket
+    |> leave_keystroke_and_sequence_modes()
     |> assign(:detected_endpoints, %{endpoint: change.endpoint})
     |> assign(:on_value, Float.round(on_value * 1.0, 2))
     |> assign(:off_value, Float.round(off_value * 1.0, 2))
@@ -151,6 +164,19 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
 
   defp handle_explorer_event(_assigns, socket), do: socket
 
+  # Their key and sequences go too: the binding rejects sequences outside sequence mode.
+  defp leave_keystroke_and_sequence_modes(%{assigns: %{binding_mode: mode}} = socket)
+       when mode in [:keystroke, :sequence] do
+    assign(socket,
+      binding_mode: :simple,
+      keystroke: nil,
+      on_sequence_id: nil,
+      off_sequence_id: nil
+    )
+  end
+
+  defp leave_keystroke_and_sequence_modes(socket), do: socket
+
   defp initialize_wizard(socket, element, _mode) do
     train_id = get_train_id(element)
     sequences = if train_id, do: Train.list_sequences(train_id), else: []
@@ -161,7 +187,6 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     socket
     |> assign(:wizard_step, initial_step)
     |> assign(:detected_endpoints, detected_endpoints)
-    |> assign(:manual_selections, %{})
     |> assign(:mapping_complete, mapping_complete)
     |> assign(:selected_input_id, get_existing_input_id(element))
     |> assign(:on_value, get_existing_on_value(element))
