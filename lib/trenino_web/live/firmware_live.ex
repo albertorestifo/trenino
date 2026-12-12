@@ -52,6 +52,7 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:master_build, nil)
      |> assign(:master_error, nil)
      |> assign(:fetching_master, false)
+     |> assign(:refetch_master, false)
      |> then(fn socket ->
        if connected?(socket) do
          socket |> refresh_serial_ports() |> fetch_master_build()
@@ -64,11 +65,15 @@ defmodule TreninoWeb.FirmwareLive do
   # Dev mode only: the master build's manifest, fetched on mount and on demand.
   defp fetch_master_build(socket, opts \\ [])
   defp fetch_master_build(%{assigns: %{dev_mode: false}} = socket, _opts), do: socket
-  defp fetch_master_build(%{assigns: %{fetching_master: true}} = socket, _opts), do: socket
+  # A forced fetch asked for while another runs follows it, so a refresh is
+  # never lost behind a fetch that may return the cached build.
+  defp fetch_master_build(%{assigns: %{fetching_master: true}} = socket, opts) do
+    if Keyword.get(opts, :force, false), do: assign(socket, :refetch_master, true), else: socket
+  end
 
   defp fetch_master_build(socket, opts) do
     socket
-    |> assign(fetching_master: true, master_error: nil)
+    |> assign(fetching_master: true, refetch_master: false, master_error: nil)
     |> start_async(:fetch_master, fn -> MasterBuild.fetch(opts) end)
   end
 
@@ -100,18 +105,21 @@ defmodule TreninoWeb.FirmwareLive do
   def handle_async(:fetch_master, result, socket) do
     socket = assign(socket, :fetching_master, false)
 
-    case result do
-      {:ok, {:ok, %MasterBuild{} = build}} ->
-        {:noreply, assign(socket, master_build: build, master_error: nil)}
+    socket =
+      case result do
+        {:ok, {:ok, %MasterBuild{} = build}} ->
+          assign(socket, master_build: build, master_error: nil)
 
-      {:ok, {:error, reason}} ->
-        Logger.warning("Fetching the master firmware build failed: #{inspect(reason)}")
-        {:noreply, assign(socket, :master_error, MasterBuild.error_message(reason))}
+        {:ok, {:error, reason}} ->
+          master_fetch_failed(socket, reason)
 
-      {:exit, reason} ->
-        Logger.warning("Fetching the master firmware build failed: #{inspect(reason)}")
-        {:noreply, assign(socket, :master_error, MasterBuild.error_message(reason))}
-    end
+        {:exit, reason} ->
+          master_fetch_failed(socket, reason)
+      end
+
+    if socket.assigns.refetch_master,
+      do: {:noreply, fetch_master_build(socket, force: true)},
+      else: {:noreply, socket}
   end
 
   def handle_async({:start_upload, port, origin}, result, socket) do
@@ -135,6 +143,11 @@ defmodule TreninoWeb.FirmwareLive do
       {:exit, reason} ->
         {:noreply, upload_start_failed(socket, port, origin, {:exit, reason})}
     end
+  end
+
+  defp master_fetch_failed(socket, reason) do
+    Logger.warning("Fetching the master firmware build failed: #{inspect(reason)}")
+    assign(socket, :master_error, MasterBuild.error_message(reason))
   end
 
   defp serial_ports_listed(socket) do
@@ -461,14 +474,15 @@ defmodule TreninoWeb.FirmwareLive do
     {:noreply, fetch_master_build(socket, force: true)}
   end
 
-  # The board comes from the device when it is known, or from the form when
-  # the user chose it.
+  # The board comes from the device when it is known (whatever the event
+  # says), or from the form when the user chose it.
   @impl true
   def handle_event("flash_master", %{"port" => port} = params, socket) do
     environment =
-      case params do
-        %{"environment" => env} when is_binary(env) and env != "" -> env
-        _ -> master_board(socket.assigns.nav_devices, port)
+      case {master_board(socket.assigns.nav_devices, port), params} do
+        {board, _} when is_binary(board) -> board
+        {nil, %{"environment" => env}} when is_binary(env) and env != "" -> env
+        _ -> nil
       end
 
     {:noreply, start_master_upload(socket, port, environment)}

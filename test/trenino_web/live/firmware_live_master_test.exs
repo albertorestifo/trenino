@@ -222,6 +222,42 @@ defmodule TreninoWeb.FirmwareLiveMasterTest do
       assert render(view) =~ "doesn&#39;t know how to flash this board"
     end
 
+    test "a known board is flashed with its own image whatever the event says", %{conn: conn} do
+      test_pid = self()
+      stub(MasterBuild, :fetch, fn _opts -> {:ok, build()} end)
+      stub(MasterBuild, :download, fn _build, env -> {:ok, "/cache/#{env}.hex"} end)
+
+      stub(UploadManager, :start_upload_from_path, fn _port, env, _path ->
+        send(test_pid, {:flash, env})
+        {:ok, "upload-1"}
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      render_async(view)
+      show_devices(view, [device("COM3", board: "uno")])
+
+      render_hook(view, "flash_master", %{"port" => "COM3", "environment" => "leonardo"})
+      render_async(view)
+      assert_received {:flash, "uno"}
+    end
+
+    test "a refresh asked for during a fetch runs after it", %{conn: conn} do
+      test_pid = self()
+
+      stub(MasterBuild, :fetch, fn opts ->
+        send(test_pid, {:fetching, self(), opts})
+        receive do: (:go -> {:ok, build()})
+      end)
+
+      {:ok, view, _html} = live(conn, ~p"/firmware")
+      assert_receive {:fetching, first, []}
+      render_hook(view, "fetch_master", %{})
+      send(first, :go)
+      assert_receive {:fetching, second, [force: true]}
+      send(second, :go)
+      assert render_async(view) =~ "ab12cd3"
+    end
+
     test "warns when the build is outside the supported firmware range", %{conn: conn} do
       previous = Application.get_env(:trenino, :firmware_version_requirement)
       Application.put_env(:trenino, :firmware_version_requirement, "~> 3.6")

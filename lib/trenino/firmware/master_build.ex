@@ -153,7 +153,8 @@ defmodule Trenino.Firmware.MasterBuild do
   def error_message(:checksum_mismatch),
     do:
       "The download did not match the master build this page shows: master has moved on, " <>
-        "or the nightly workflow is replacing it. Fetching the newest build; flash again."
+        "or the nightly workflow is replacing it. Fetching the newest build; flash again, " <>
+        "and if this repeats, wait a minute for the workflow to finish."
 
   def error_message({:http_error, 403}),
     do: "GitHub refused the request (HTTP 403), probably its rate limit. Try again later."
@@ -182,6 +183,8 @@ defmodule Trenino.Firmware.MasterBuild do
         with :ok <- File.write(partial, body),
              :ok <- File.rename(partial, path) do
           {:ok, path}
+        else
+          {:error, reason} -> {:error, {:cache_dir_error, reason}}
         end
 
       File.rm(partial)
