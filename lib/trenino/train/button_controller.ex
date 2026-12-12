@@ -176,7 +176,9 @@ defmodule Trenino.Train.ButtonController do
     Logger.info("[ButtonController] Train activated: #{train.name}")
     # Cancel active buttons from previous train
     state = cancel_all_active_buttons(state)
-    {:noreply, state |> load_bindings_for_train(train) |> apply_cached_inputs()}
+    new_train? = not same_train?(state.active_train, train)
+    state = load_bindings_for_train(state, train)
+    {:noreply, if(new_train?, do: apply_cached_inputs(state), else: state)}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -271,6 +273,10 @@ defmodule Trenino.Train.ButtonController do
   # live update in the mailbox (older, or followed by a newer one) wins.
   # Only simple bindings: their press only sets a value, while a momentary,
   # sequence or keystroke press would act as if pressed just now.
+  # Detection re-announces a train after it is edited; that is not a new train.
+  defp same_train?(%{id: id}, %{id: id}), do: true
+  defp same_train?(_old, _new), do: false
+
   # Not on a reload of the same train: the simulator may have been moved on
   # purpose since, and saving a binding must not snap it back.
   defp apply_cached_inputs(%State{} = state),

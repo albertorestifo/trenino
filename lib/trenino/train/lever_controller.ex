@@ -234,7 +234,9 @@ defmodule Trenino.Train.LeverController do
 
   def handle_info({:train_changed, train}, %State{} = state) do
     Logger.info("[LeverController] Train activated: #{train.name}")
-    {:noreply, state |> load_bindings_for_train(train) |> apply_cached_inputs()}
+    new_train? = not same_train?(state.active_train, train)
+    state = load_bindings_for_train(state, train)
+    {:noreply, if(new_train?, do: apply_cached_inputs(state), else: state)}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -344,6 +346,10 @@ defmodule Trenino.Train.LeverController do
   # when a port is first subscribed and when a train becomes active. Applied
   # inline: a live update already in the mailbox is older than the cache or
   # followed by a newer one, so the last value applied is the latest.
+  # Detection re-announces a train after it is edited; that is not a new train.
+  defp same_train?(%{id: id}, %{id: id}), do: true
+  defp same_train?(_old, _new), do: false
+
   # Not on a reload of the same train: the simulator may have been moved on
   # purpose since, and saving a binding must not snap it back.
   defp apply_cached_inputs(%State{} = state),

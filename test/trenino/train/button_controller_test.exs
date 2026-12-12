@@ -927,6 +927,10 @@ defmodule Trenino.Train.ButtonControllerTest do
       # Saving a binding reloads without re-sending the held switch.
       ButtonController.reload_bindings()
       assert ButtonController.get_state().last_sent_values == %{}
+
+      # An edited train announced again is not a new train either.
+      send(controller, {:train_changed, %{train | name: "Replay edited"}})
+      assert ButtonController.get_state().last_sent_values == %{}
     end
   end
 
