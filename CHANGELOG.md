@@ -44,6 +44,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Quitting Trenino now waits for its background service to finish stopping, and stops
   it if it does not within a few seconds, so it no longer keeps running and holding
   your controllers' ports after the window closes.
+- Button detection in Train Sim World now suggests on and off values from the control's
+  real range. Before, the range was never read and the values stayed at their defaults.
+- The output binding wizard now says why a save was refused, for example when the output
+  already has a binding on this train. Before, nothing appeared.
+- A script link that names the wrong train no longer opens the script under that train.
+- Saving a script with a name already used on its train now marks the name field.
+  Before, the form asked you to fix highlighted fields but highlighted none.
 
 ## [0.9.5] - 2026-12-04
 
