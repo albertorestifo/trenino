@@ -505,4 +505,105 @@ defmodule Trenino.Serial.Connection.DeviceConnectionTest do
       assert DeviceConnection.should_retry?(%{conn | failed_at: now - 5_000})
     end
   end
+
+  describe "parking" do
+    defp handshake_failure(conn) do
+      conn
+      |> DeviceConnection.set_error_reason(:no_valid_response)
+      |> DeviceConnection.mark_disconnecting()
+      |> DeviceConnection.mark_failed()
+    end
+
+    test "a port is parked as not_trenino after three handshake failures in a row" do
+      conn = SerialTestHelpers.build_discovering_connection()
+
+      first = handshake_failure(conn)
+      assert first.parked == nil
+
+      second = handshake_failure(DeviceConnection.new(first.port, self(), first))
+      assert second.parked == nil
+
+      third = handshake_failure(DeviceConnection.new(second.port, self(), second))
+      assert third.parked == :not_trenino
+      refute DeviceConnection.should_retry?(third, 0)
+    end
+
+    test "only handshake failures in a row count towards parking" do
+      busy = fn conn ->
+        conn
+        |> DeviceConnection.set_error_reason(:ebusy)
+        |> DeviceConnection.mark_disconnecting()
+        |> DeviceConnection.mark_failed()
+      end
+
+      retry = &DeviceConnection.new(&1.port, self(), &1)
+
+      conn = SerialTestHelpers.build_connecting_connection()
+
+      conn =
+        conn |> busy.() |> retry.() |> busy.() |> retry.() |> DeviceConnection.mark_discovering()
+
+      failed = handshake_failure(conn)
+      assert failed.failures == 3
+      assert failed.handshake_failures == 1
+      assert failed.parked == nil
+
+      # A busy port in between starts the count again.
+      failed =
+        failed
+        |> retry.()
+        |> DeviceConnection.mark_discovering()
+        |> handshake_failure()
+        |> retry.()
+        |> busy.()
+
+      assert failed.handshake_failures == 0
+      assert failed.parked == nil
+    end
+
+    test "a new attempt starts unparked" do
+      conn =
+        SerialTestHelpers.build_failed_connection()
+        |> DeviceConnection.park(:user)
+
+      assert DeviceConnection.new(conn.port, self(), conn).parked == nil
+    end
+
+    test "a user-parked port is never retried" do
+      conn =
+        SerialTestHelpers.build_failed_connection(
+          failed_at: System.monotonic_time(:millisecond) - 3_600_000
+        )
+
+      assert DeviceConnection.should_retry?(conn)
+      refute DeviceConnection.should_retry?(DeviceConnection.park(conn, :user))
+    end
+
+    test "transient failures never park a port" do
+      conn = SerialTestHelpers.build_connected_connection()
+
+      failed =
+        Enum.reduce(1..5, conn, fn _, acc ->
+          acc
+          |> DeviceConnection.set_error_reason(:eio)
+          |> DeviceConnection.mark_disconnecting()
+          |> DeviceConnection.mark_failed()
+          |> then(fn %DeviceConnection{} = c -> %DeviceConnection{c | status: :connected} end)
+        end)
+
+      assert failed.parked == nil
+    end
+  end
+
+  describe "device serial" do
+    test "mark_connected keeps the serial the device reports" do
+      identity = %{SerialTestHelpers.build_identity_response() | serial: 1234}
+
+      conn =
+        SerialTestHelpers.build_discovering_connection()
+        |> DeviceConnection.mark_connected(identity)
+
+      assert conn.device_serial == 1234
+    end
+  end
 end

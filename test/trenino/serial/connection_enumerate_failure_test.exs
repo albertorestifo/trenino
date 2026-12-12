@@ -84,7 +84,7 @@ defmodule Trenino.Serial.Connection.EnumerateFailureTest do
     |> stub(:configure, fn _pid, _opts -> :ok end)
     |> stub(:close, fn _pid -> :ok end)
 
-    stub(Trenino.Serial.Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Trenino.Serial.Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
 
     pid = start_supervised!(Connection)
 

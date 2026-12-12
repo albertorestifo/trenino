@@ -407,10 +407,9 @@ defmodule Trenino.Train.ScriptRunner do
   end
 
   defp set_hardware_output(output, on?) do
-    port = ConfigurationManager.config_id_to_port(output.device.config_id)
+    value = if on?, do: :high, else: :low
 
-    if port do
-      value = if on?, do: :high, else: :low
+    for port <- ConfigurationManager.config_id_to_ports(output.device.config_id) do
       Hardware.set_output(port, output.pin, value)
     end
   end
@@ -427,11 +426,9 @@ defmodule Trenino.Train.ScriptRunner do
         Logger.warning("[ScriptRunner] No i2c module found at address #{i2c_address}")
 
       mod ->
-        port = ConfigurationManager.config_id_to_port(mod.device.config_id)
+        bytes = chip_module(mod.module_chip).encode_string(text, mod.params)
 
-        if port do
-          chip_mod = chip_module(mod.module_chip)
-          bytes = chip_mod.encode_string(text, mod.params)
+        for port <- ConfigurationManager.config_id_to_ports(mod.device.config_id) do
           Hardware.write_segments(port, i2c_address, bytes)
         end
     end

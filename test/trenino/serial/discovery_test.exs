@@ -89,11 +89,26 @@ defmodule Trenino.Serial.DiscoveryTest do
       assert stats.writes == 5
     end
 
-    test "asks for the board on the first attempts, then sends the plain request" do
+    test "asks for board, serial and input state on the first attempts, then sends the plain request" do
       {_result, stats} = run_discovery([])
 
       assert [6, 6, 6, 5, 5] = Enum.map(stats.sent, &byte_size/1)
-      assert <<0x00, _id::32, 0x01>> = hd(stats.sent)
+      assert <<0x00, _id::32, 0x07>> = hd(stats.sent)
+    end
+
+    test "sends a different random request id each attempt" do
+      {_result, stats} = run_discovery([])
+
+      ids = Enum.map(stats.sent, fn <<0x00, id::little-32, _rest::binary>> -> id end)
+      assert length(Enum.uniq(ids)) == 5
+      assert Enum.all?(ids, &(&1 > 0))
+    end
+
+    test "returns the serial the device reports" do
+      {result, _stats} =
+        run_discovery([frame(%IdentityResponse{@identity | board: :micro, serial: 0xA1B2C3D4})])
+
+      assert {:ok, %IdentityResponse{board: :micro, serial: 0xA1B2C3D4}} = result
     end
 
     test "returns the board the device reports" do
@@ -106,6 +121,15 @@ defmodule Trenino.Serial.DiscoveryTest do
       {_result, stats} = run_discovery([frame(%InputValue{pin: 1, value: 0})])
 
       assert Enum.all?(stats.read_timeouts, &(&1 > 0 and &1 <= 1_000))
+    end
+
+    test "settle delay depends on the board the USB id names" do
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [{0x1B4F, 0x9206}]) == 250
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [{0x2341, 0x8036}]) == 250
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [{0x2341, 0x0043}]) == 1_500
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [{0x2341, 0x0042}]) == 3_000
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [{0x1A86, 0x7523}]) == 3_000
+      assert Mimic.call_original(Discovery, :board_settle_delay_ms, [nil]) == 3_000
     end
 
     test "returns a read error immediately" do

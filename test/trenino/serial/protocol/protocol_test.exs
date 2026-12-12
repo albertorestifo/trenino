@@ -48,6 +48,55 @@ defmodule Trenino.Serial.ProtocolTest do
 
       assert {:ok, %IdentityRequest{request_id: 1, report_board: true}} = Message.decode(encoded)
     end
+
+    test "resend_state and report_serial set flag bits 1 and 2" do
+      request = %IdentityRequest{
+        request_id: 2,
+        report_board: true,
+        resend_state: true,
+        report_serial: true
+      }
+
+      {:ok, encoded} = IdentityRequest.encode(request)
+      assert encoded == <<0x00, 0x02, 0x00, 0x00, 0x00, 0x07>>
+      assert {:ok, ^request} = Message.decode(encoded)
+
+      {:ok, encoded} = IdentityRequest.encode(%IdentityRequest{request_id: 2, resend_state: true})
+      assert encoded == <<0x00, 0x02, 0x00, 0x00, 0x00, 0x02>>
+    end
+  end
+
+  describe "IdentityResponse serial" do
+    test "decodes the 17-byte form with board and serial" do
+      body =
+        <<0x01::little-32, 3, 7, 0, 42::little-32, 1, 0xD4, 0xC3, 0xB2, 0xA1>>
+
+      assert {:ok, %IdentityResponse{board: :sparkfun_promicro16, serial: 0xA1B2C3D4}} =
+               IdentityResponse.decode_body(body)
+    end
+
+    test "has no serial in the 12- and 13-byte forms" do
+      assert {:ok, %IdentityResponse{serial: nil, board: nil}} =
+               IdentityResponse.decode_body(<<1::little-32, 3, 6, 0, 42::little-32>>)
+
+      assert {:ok, %IdentityResponse{serial: nil, board: :uno}} =
+               IdentityResponse.decode_body(<<1::little-32, 3, 6, 0, 42::little-32, 4>>)
+    end
+
+    test "round-trips the serial and ignores bytes after it" do
+      response = %IdentityResponse{
+        request_id: 9,
+        version: "3.7.0",
+        config_id: 5,
+        board: :micro,
+        serial: 0xFFFF0001
+      }
+
+      {:ok, encoded} = IdentityResponse.encode(response)
+      assert byte_size(encoded) == 17
+      assert {:ok, ^response} = Message.decode(encoded)
+      assert {:ok, ^response} = Message.decode(encoded <> <<0xEE>>)
+    end
   end
 
   describe "IdentityResponse" do

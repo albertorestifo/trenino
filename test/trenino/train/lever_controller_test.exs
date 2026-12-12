@@ -505,6 +505,25 @@ defmodule Trenino.Train.LeverControllerTest do
     end
   end
 
+  describe "state held at connect" do
+    test "a lever's position reported before the subscription is applied", context do
+      client = connect_simulator()
+      test_pid = self()
+
+      Mimic.stub(Client, :set, fn ^client, @endpoint, value ->
+        send(test_pid, {:set, value})
+        {:ok, %{"Result" => "Success"}}
+      end)
+
+      Mimic.stub(Trenino.Hardware.ConfigurationManager, :subscribe_input_values, fn _ -> :ok end)
+
+      Mimic.stub(Trenino.Hardware.ConfigurationManager, :get_input_values, fn _ -> %{2 => 300} end)
+
+      bind_throttle(context)
+      assert_receive {:set, 0.3}, 1_000
+    end
+  end
+
   describe "device reconnects" do
     test "subscribes to each port once across a disconnect and reconnect", %{test: test} do
       test_pid = self()

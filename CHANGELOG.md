@@ -6,7 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- With firmware 3.7.0 or later, a controller reports the state of switches and levers
+  already held when Trenino connects, so a switch that was on before you started the
+  app no longer stays unknown until you move it.
+- With firmware 3.7.0 or later, each controller reports a serial number, shown in the
+  device menu. Two controllers flashed with the same configuration are now told apart,
+  and the menu warns when they share one.
+- A **Connect** button in the device menu for a controller you disconnected, or for a
+  port that Trenino gave up on.
+
+### Changed
+
+- Each controller now connects on its own, so a slow or unresponsive port no longer
+  holds up the others.
+- Pro Micro, Leonardo and Micro controllers connect in about a quarter of a second
+  instead of three, since they don't restart when the port opens; an Uno waits 1.5 s.
+- A port that answers but isn't a Trenino controller is left alone after three tries
+  and shown as "Not a Trenino device", instead of being reset every minute.
+
 ### Fixed
+
+- **Disconnect** in the device menu now keeps the controller disconnected until you
+  press **Connect**; before, it reconnected within a few seconds.
+- A controller that stops responding without its port closing is now noticed after
+  about 6 seconds and reconnected, instead of looking connected forever.
+- A garbled or oversized serial frame is dropped instead of growing without limit.
 
 - SimRail with the TreninoBridge mod no longer fails to start after a SimRail update.
   TreninoInteropGuard locked a file that MelonLoader has to replace after each game

@@ -129,4 +129,36 @@ defmodule Trenino.Serial.FramingTest do
 
     assert frames == [valid_input]
   end
+
+  describe "overlong partial frames" do
+    test "drops a partial frame past max_length and its tail up to the next delimiter" do
+      {:ok, state} = Framing.init(max_length: 8)
+
+      {:ok, [], state} = Framing.remove_framing(:binary.copy(<<0x41>>, 9), state)
+      assert state.buffer == <<>>
+
+      # The rest of the garbage frame is dropped, the next frame is kept.
+      {:ok, framed, _} = Framing.add_framing(<<0x06>>, state)
+
+      assert {:ok, [<<0x06>>], _state} =
+               Framing.remove_framing(<<0x41, 0x41, 0x00>> <> framed, state)
+    end
+
+    test "defaults to max_frame_bytes" do
+      {:ok, state} = Framing.init([])
+      assert state.max_length == Framing.max_frame_bytes()
+
+      big = :binary.copy(<<0x41>>, Framing.max_frame_bytes())
+      assert {:in_frame, [], %{buffer: ^big}} = Framing.remove_framing(big, state)
+      assert {:ok, [], %{buffer: <<>>}} = Framing.remove_framing(big <> <<0x41>>, state)
+    end
+
+    test "flush ends discarding" do
+      {:ok, state} = Framing.init(max_length: 4)
+      {:ok, [], state} = Framing.remove_framing(<<1, 1, 1, 1, 1>>, state)
+      state = Framing.flush(:receive, state)
+      {:ok, framed, _} = Framing.add_framing(<<0x06>>, state)
+      assert {:ok, [<<0x06>>], _} = Framing.remove_framing(framed, state)
+    end
+  end
 end

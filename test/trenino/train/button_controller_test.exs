@@ -860,6 +860,80 @@ defmodule Trenino.Train.ButtonControllerTest do
     end
   end
 
+  describe "state held at connect" do
+    setup :set_mimic_global
+
+    test "replays a held switch for simple bindings only" do
+      {:ok, train} =
+        TrainContext.create_train(%{name: "Replay", identifiers: [%{identifier: "replay"}]})
+
+      {:ok, light} = TrainContext.create_element(train.id, %{name: "Light", type: :button})
+      {:ok, door} = TrainContext.create_element(train.id, %{name: "Door", type: :button})
+      {:ok, device} = Hardware.create_device(%{name: "Replay Device"})
+
+      {:ok, light_in} =
+        Hardware.create_input(device.id, %{pin: 5, input_type: :button, debounce: 20})
+
+      {:ok, door_in} =
+        Hardware.create_input(device.id, %{pin: 6, input_type: :button, debounce: 20})
+
+      {:ok, _} =
+        TrainContext.create_button_binding(light.id, light_in.id, %{
+          endpoint: "Light.InputValue",
+          mode: :simple,
+          on_value: 1.0,
+          off_value: 0.0
+        })
+
+      {:ok, seq} = TrainContext.create_sequence(train.id, %{name: "Open"})
+      TrainContext.set_sequence_commands(seq, [%{endpoint: "Door.InputValue", value: 1.0}])
+
+      {:ok, _} =
+        TrainContext.create_button_binding(door.id, door_in.id, %{
+          mode: :sequence,
+          on_sequence_id: seq.id
+        })
+
+      port = "/dev/cu.replay#{System.unique_integer([:positive])}"
+
+      device_conn = %DeviceConnection{
+        port: port,
+        status: :connected,
+        device_config_id: device.config_id
+      }
+
+      Mimic.stub(Trenino.Hardware.ConfigurationManager, :subscribe_input_values, fn _ -> :ok end)
+
+      Mimic.stub(Trenino.Hardware.ConfigurationManager, :get_input_values, fn ^port ->
+        %{5 => 1, 6 => 1}
+      end)
+
+      Mimic.stub(Trenino.Serial.Connection, :subscribe, fn -> :ok end)
+      # The device connects before any train is active: its presses are
+      # dropped then and applied when the train loads.
+      Mimic.stub(Trenino.Serial.Connection, :list_devices, fn -> [] end)
+      controller = start_supervised!(ButtonController)
+
+      Mimic.stub(Trenino.Serial.Connection, :list_devices, fn -> [device_conn] end)
+      send(controller, {:devices_updated, [device_conn]})
+      assert ButtonController.get_state().last_sent_values == %{}
+
+      send(controller, {:train_changed, train})
+      state = ButtonController.get_state()
+
+      assert state.last_sent_values[light.id] == 1.0
+      refute Map.has_key?(state.active_buttons, door.id)
+
+      # Saving a binding reloads without re-sending the held switch.
+      ButtonController.reload_bindings()
+      assert ButtonController.get_state().last_sent_values == %{}
+
+      # An edited train announced again is not a new train either.
+      send(controller, {:train_changed, %{train | name: "Replay edited"}})
+      assert ButtonController.get_state().last_sent_values == %{}
+    end
+  end
+
   defp wait_until(fun, attempts \\ 100)
   defp wait_until(_fun, 0), do: flunk("condition never became true")
 

@@ -219,6 +219,67 @@ defmodule TreninoWeb.ConfigurationListLiveTest do
     end
   end
 
+  describe "parked and duplicate devices" do
+    test "a user-disconnected device shows Disconnected and a Connect button", %{conn: conn} do
+      test_pid = self()
+      stub(Connection, :connect, fn port -> send(test_pid, {:connect, port}) end)
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      send(
+        view.pid,
+        {:devices_updated, [%{device("COM4", :failed) | parked: :user, error_reason: "x"}]}
+      )
+
+      html = open_dropdown(view)
+      assert html =~ "Disconnected"
+      refute html =~ "Failed"
+
+      view |> element("button[phx-click='nav_connect_device']") |> render_click()
+      assert_receive {:connect, "COM4"}
+    end
+
+    test "a device parked as not a Trenino device says so", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      send(
+        view.pid,
+        {:devices_updated,
+         [
+           %{
+             device("COM5", :failed)
+             | parked: :not_trenino,
+               error_type: :no_valid_response,
+               error_reason: "No Trenino firmware detected"
+           }
+         ]}
+      )
+
+      html = open_dropdown(view)
+      assert html =~ "Not a Trenino device"
+      assert html =~ "Press Connect to try again"
+      assert has_element?(view, "button[phx-click='nav_connect_device'][phx-value-port='COM5']")
+    end
+
+    test "two connected devices with one configuration are both flagged, with their serials",
+         %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/")
+
+      send(
+        view.pid,
+        {:devices_updated,
+         [
+           %{device("COM1", :connected) | device_config_id: 9, device_serial: 0xA1},
+           %{device("COM2", :connected) | device_config_id: 9, device_serial: 0xB2}
+         ]}
+      )
+
+      html = open_dropdown(view)
+      assert length(String.split(html, "runs the same configuration")) == 3
+      assert html =~ "000000A1"
+      assert html =~ "000000B2"
+    end
+  end
+
   defp open_dropdown(view) do
     view |> element("button[phx-click='nav_toggle_dropdown']") |> render_click()
   end

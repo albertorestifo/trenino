@@ -76,6 +76,11 @@ defmodule TreninoWeb.NavHook do
     {:halt, socket}
   end
 
+  defp handle_event("nav_connect_device", %{"port" => port}, socket) do
+    Connection.connect(port)
+    {:halt, socket}
+  end
+
   defp handle_event(_event, _params, socket) do
     {:cont, socket}
   end

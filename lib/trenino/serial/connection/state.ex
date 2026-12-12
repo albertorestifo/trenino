@@ -22,14 +22,16 @@ defmodule Trenino.Serial.Connection.State do
   @type t :: %__MODULE__{
           ports: %{String.t() => DeviceConnection.t()},
           enumerate_failing?: boolean(),
-          upload_owners: %{String.t() => upload_owner()}
+          upload_owners: %{String.t() => upload_owner()},
+          workers: %{pid() => String.t()}
         }
 
   # enumerate_failing? is true while serial port enumeration keeps failing, so
   # the failure is logged once per streak instead of on every scan.
   # upload_owners maps each port being flashed to the owner of its token;
   # several ports can be flashed at once.
-  defstruct ports: %{}, enumerate_failing?: false, upload_owners: %{}
+  # workers maps each running PortWorker (monitored) to its port.
+  defstruct ports: %{}, enumerate_failing?: false, upload_owners: %{}, workers: %{}
 
   @doc "Get a connection by port name"
   @spec get(t(), String.t()) :: DeviceConnection.t() | nil

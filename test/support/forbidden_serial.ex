@@ -105,6 +105,7 @@ defmodule Trenino.Test.ForbiddenSerialDiscovery do
   """
 
   def discover(_uart_pid), do: forbid("Trenino.Serial.Discovery.discover/1")
+  def discover(_uart_pid, _opts), do: forbid("Trenino.Serial.Discovery.discover/2")
 
   defp forbid(call) do
     raise """

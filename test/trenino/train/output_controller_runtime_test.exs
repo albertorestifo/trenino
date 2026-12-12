@@ -24,7 +24,7 @@ defmodule Trenino.Train.OutputControllerRuntimeTest do
       {:ok, Map.new(paths, &{&1, 1.0})}
     end)
 
-    Mimic.stub(ConfigurationManager, :config_id_to_port, fn _ -> "COM1" end)
+    Mimic.stub(ConfigurationManager, :config_id_to_ports, fn _ -> ["COM1"] end)
 
     Mimic.stub(Hardware, :set_output, fn port, pin, value ->
       send(owner, {:output, port, pin, value})

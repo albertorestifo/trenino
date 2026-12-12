@@ -191,7 +191,7 @@ defmodule Trenino.Train.LeverController do
     state =
       case Train.get_active_train() do
         nil -> state
-        train -> load_bindings_for_train(state, train)
+        train -> state |> load_bindings_for_train(train) |> apply_cached_inputs()
       end
 
     {:ok, state}
@@ -234,7 +234,9 @@ defmodule Trenino.Train.LeverController do
 
   def handle_info({:train_changed, train}, %State{} = state) do
     Logger.info("[LeverController] Train activated: #{train.name}")
-    {:noreply, load_bindings_for_train(state, train)}
+    new_train? = not same_train?(state.active_train, train)
+    state = load_bindings_for_train(state, train)
+    {:noreply, if(new_train?, do: apply_cached_inputs(state), else: state)}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -311,6 +313,14 @@ defmodule Trenino.Train.LeverController do
 
   # Private Functions
 
+  defp cached_input_values(port) do
+    ConfigurationManager.get_input_values(port)
+  catch
+    :exit, reason ->
+      Logger.warning("[LeverController] No cached readings for #{port}: #{inspect(reason)}")
+      %{}
+  end
+
   defp rebuild_input_lookup(%State{subscribed_ports: old_ports} = state) do
     devices = SerialConnection.list_devices()
 
@@ -323,11 +333,32 @@ defmodule Trenino.Train.LeverController do
 
     # PubSub subscriptions outlive a device disconnect, so a port that comes
     # back must not be subscribed a second time.
-    new_ports
-    |> MapSet.difference(old_ports)
-    |> Enum.each(&ConfigurationManager.subscribe_input_values/1)
+    added = MapSet.difference(new_ports, old_ports)
+    Enum.each(added, &ConfigurationManager.subscribe_input_values/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
+    |> apply_cached_inputs(added)
+  end
+
+  # A device resends its levers' positions on connect, which can reach
+  # ConfigurationManager before this controller subscribes, and values that
+  # came in while no train was active were dropped. So the cache is applied
+  # when a port is first subscribed and when a train becomes active. Applied
+  # inline: a live update already in the mailbox is older than the cache or
+  # followed by a newer one, so the last value applied is the latest.
+  # Detection re-announces a train after it is edited; that is not a new train.
+  defp same_train?(%{id: id}, %{id: id}), do: true
+  defp same_train?(_old, _new), do: false
+
+  # Not on a reload of the same train: the simulator may have been moved on
+  # purpose since, and saving a binding must not snap it back.
+  defp apply_cached_inputs(%State{} = state),
+    do: apply_cached_inputs(state, state.subscribed_ports)
+
+  defp apply_cached_inputs(%State{} = state, ports) do
+    for port <- ports, {pin, value} <- cached_input_values(port), reduce: state do
+      acc -> apply_input_update(acc, port, pin, value)
+    end
   end
 
   defp add_device_inputs(device_conn, {lookup, ports}) do

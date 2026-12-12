@@ -151,6 +151,17 @@ defmodule Trenino.Hardware.ConfigurationManager do
     end
   end
 
+  @doc """
+  Every connected port running `config_id`. Usually one; two boards given the
+  same configuration both get outputs and displays.
+  """
+  @spec config_id_to_ports(integer()) :: [String.t()]
+  def config_id_to_ports(config_id) do
+    for device <- Connection.connected_devices(),
+        device.device_config_id == config_id,
+        do: device.port
+  end
+
   @doc "Convert a port to config_id by looking up connected devices"
   @spec port_to_config_id(String.t()) :: integer() | nil
   def port_to_config_id(port) do
@@ -638,7 +649,15 @@ defmodule Trenino.Hardware.ConfigurationManager do
           into: %{},
           do: {device.port, device.device_config_id}
 
-    state = Enum.reduce(connected_ports, state, &maybe_subscribe_to_port(&2, &1))
+    # Subscribed from the moment a port is being opened: the device sends its
+    # inputs' current state right after it is identified, before this process
+    # would see the port as connected.
+    opening_ports =
+      for device <- devices,
+          Map.get(device, :status, :connected) in [:connecting, :discovering, :connected],
+          do: device.port
+
+    state = Enum.reduce(opening_ports, state, &maybe_subscribe_to_port(&2, &1))
 
     {kept, gone} =
       Enum.split_with(state.input_faults, fn {port, _} ->

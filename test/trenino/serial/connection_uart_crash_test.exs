@@ -1,10 +1,10 @@
 defmodule Trenino.Serial.Connection.UartCrashTest do
   @moduledoc """
   Circuits.UART exits its own process with `:port_timed_out` when the port
-  program stops answering (flaky USB device on Windows). Connection starts
-  UART processes with `start_link`, so these tests use a real linked fake UART
-  process that dies the same way, and check that the exit signal does not take
-  Connection down.
+  program stops answering (flaky USB device on Windows). Each port's worker
+  starts its UART with `start_link`, so these tests use a real linked fake UART
+  process that dies the same way, and check that it takes down only that
+  port's worker, never Connection.
   """
 
   use Trenino.SerialSafetyCase, async: false
@@ -37,8 +37,8 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
     %{conn_pid: conn_pid, conn_ref: conn_ref}
   end
 
-  # The stubbed start_link runs inside Connection, so the fake UART is linked
-  # to Connection exactly like the real one.
+  # The stubbed start_link runs inside the port worker, so the fake UART is
+  # linked to the worker exactly like the real one.
   defp stub_uart(timeouts) do
     test_pid = self()
 
@@ -52,8 +52,9 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
     |> stub(:write, fn pid, _data -> GenServer.call(pid, {:write, nil}) end)
     |> stub(:close, fn pid -> GenServer.call(pid, {:close, nil}) end)
     |> stub(:configure, fn _pid, _opts -> :ok end)
+    |> stub(:read, fn _pid, _timeout -> {:ok, <<>>} end)
 
-    stub(Trenino.Serial.Discovery, :discover, fn _pid ->
+    stub(Trenino.Serial.Discovery, :discover, fn _pid, _opts ->
       {:ok, %IdentityResponse{request_id: 1, version: "1.0.0", config_id: 1}}
     end)
   end
@@ -119,16 +120,16 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
     end)
   end
 
-  test "request_upload_access grants the port when closing the UART times out", ctx do
+  test "request_upload_access stops the port's UART before granting it", ctx do
     stub_uart([:close])
     port = "COM3"
     uart_pid = connect(port)
-    uart_ref = Process.monitor(uart_pid)
 
     capture_log(fn ->
       assert {:ok, token} = Connection.request_upload_access(port)
       assert is_binary(token)
-      assert_receive {:DOWN, ^uart_ref, :process, ^uart_pid, :port_timed_out}, 1_000
+      # Stopped by the time access is granted, so avrdude can open the port.
+      refute Process.alive?(uart_pid)
       assert_connection_alive(ctx.conn_pid, ctx.conn_ref)
     end)
 
@@ -139,7 +140,7 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
   test "a port that fails discovery has its UART process stopped", ctx do
     stub_uart([])
 
-    stub(Trenino.Serial.Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Trenino.Serial.Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
 
     port = "COM7"
 
@@ -156,7 +157,9 @@ defmodule Trenino.Serial.Connection.UartCrashTest do
   test "send_message and request_upload_access return errors when Connection is down" do
     stop_supervised!(Connection)
 
-    assert {:error, :noproc} = Connection.send_message("COM5", %SetOutput{pin: 1, value: :low})
+    assert {:error, :unknown_port} =
+             Connection.send_message("COM5", %SetOutput{pin: 1, value: :low})
+
     assert {:error, :noproc} = Connection.request_upload_access("COM3")
   end
 end

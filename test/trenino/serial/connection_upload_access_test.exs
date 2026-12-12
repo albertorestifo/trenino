@@ -5,9 +5,8 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
     * a request_upload_access call that times out on the client side must
       not leave the port :uploading with a token nobody holds
     * the owner of an upload token dying releases the port
-    * cleanup of a disconnected port broadcasts once
-    * a cleanup that finishes after the port was granted for upload does not
-      crash Connection
+    * a disconnect broadcasts once
+    * upload access right after a disconnect works
   """
 
   use Trenino.SerialSafetyCase, async: false
@@ -59,9 +58,10 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
     end)
     |> stub(:open, fn pid, _port, _opts -> GenServer.call(pid, :open) end)
     |> stub(:configure, fn _pid, _opts -> :ok end)
+    |> stub(:read, fn _pid, _timeout -> {:ok, <<>>} end)
     |> stub(:close, close_fun)
 
-    stub(Trenino.Serial.Discovery, :discover, fn _pid ->
+    stub(Trenino.Serial.Discovery, :discover, fn _pid, _opts ->
       {:ok, %IdentityResponse{request_id: 1, version: "1.0.0", config_id: 1}}
     end)
   end
@@ -201,51 +201,48 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
     end
   end
 
-  describe "cleanup after disconnect" do
-    test "broadcasts the failed port once" do
+  describe "disconnect" do
+    test "broadcasts the disconnected port once" do
+      stub(Circuits.UART, :enumerate, fn -> %{} end)
+      stub_uart(fn uart -> GenServer.call(uart, :close) end)
+
+      start_connection()
+      port = "COM4"
+      uart = connect(port)
+      flush_device_updates()
+
+      Connection.disconnect(port)
+
+      # Sync: the disconnect has been handled.
+      assert %DeviceConnection{status: :failed, parked: :user} =
+               Enum.find(Connection.list_devices(), &(&1.port == port))
+
+      refute Process.alive?(uart)
+      assert flush_device_updates() == 1
+    end
+
+    test "upload access closes a connected port before it is granted" do
       stub(Circuits.UART, :enumerate, fn -> %{} end)
       test_pid = self()
 
       stub_uart(fn uart ->
-        send(test_pid, {:closing, self()})
+        send(test_pid, {:closed, uart})
         GenServer.call(uart, :close)
       end)
 
       start_connection()
       port = "COM4"
-      connect(port)
-      flush_device_updates()
+      uart = connect(port)
 
-      Connection.disconnect(port)
-      assert_receive {:closing, cleanup_pid}, 1_000
-      cleanup_ref = Process.monitor(cleanup_pid)
-      assert_receive {:DOWN, ^cleanup_ref, :process, ^cleanup_pid, _}, 1_000
-
-      # Sync: the UART :DOWN and {:cleanup_complete} have been handled.
-      assert %DeviceConnection{status: :failed} =
-               Enum.find(Connection.list_devices(), &(&1.port == port))
-
-      # Disconnecting is broadcast once, then failed once.
-      assert flush_device_updates() == 2
+      assert {:ok, token} = Connection.request_upload_access(port)
+      assert_received {:closed, ^uart}
+      refute Process.alive?(uart)
+      assert :ok = Connection.release_upload_access(port, token)
     end
 
-    test "a cleanup finishing after the port was granted for upload keeps it reserved" do
+    test "upload access right after a disconnect keeps the port reserved" do
       stub(Circuits.UART, :enumerate, fn -> %{} end)
-      test_pid = self()
-
-      # The cleanup task blocks in close until released; Connection's own
-      # close (when granting upload access) goes through.
-      stub_uart(fn uart ->
-        if self() != Process.whereis(Connection) do
-          send(test_pid, {:closing, self()})
-
-          receive do
-            :continue -> :ok
-          end
-        end
-
-        GenServer.call(uart, :close)
-      end)
+      stub_uart(fn uart -> GenServer.call(uart, :close) end)
 
       conn_pid = start_connection()
       conn_ref = Process.monitor(conn_pid)
@@ -253,13 +250,7 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       connect(port)
 
       Connection.disconnect(port)
-      assert_receive {:closing, cleanup_pid}, 1_000
-
       assert {:ok, token} = Connection.request_upload_access(port)
-
-      cleanup_ref = Process.monitor(cleanup_pid)
-      send(cleanup_pid, :continue)
-      assert_receive {:DOWN, ^cleanup_ref, :process, ^cleanup_pid, _}, 1_000
 
       assert %DeviceConnection{status: :uploading} =
                Enum.find(Connection.list_devices(), &(&1.port == port))

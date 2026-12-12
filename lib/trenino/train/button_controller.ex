@@ -138,7 +138,7 @@ defmodule Trenino.Train.ButtonController do
     state =
       case Train.get_active_train() do
         nil -> state
-        train -> load_bindings_for_train(state, train)
+        train -> state |> load_bindings_for_train(train) |> apply_cached_inputs()
       end
 
     {:ok, state}
@@ -176,8 +176,9 @@ defmodule Trenino.Train.ButtonController do
     Logger.info("[ButtonController] Train activated: #{train.name}")
     # Cancel active buttons from previous train
     state = cancel_all_active_buttons(state)
-    new_state = load_bindings_for_train(state, train)
-    {:noreply, new_state}
+    new_train? = not same_train?(state.active_train, train)
+    state = load_bindings_for_train(state, train)
+    {:noreply, if(new_train?, do: apply_cached_inputs(state), else: state)}
   end
 
   def handle_info({:train_detected, _}, %State{} = state) do
@@ -238,6 +239,14 @@ defmodule Trenino.Train.ButtonController do
 
   # Private Functions
 
+  defp cached_input_values(port) do
+    ConfigurationManager.get_input_values(port)
+  catch
+    :exit, reason ->
+      Logger.warning("[ButtonController] No cached readings for #{port}: #{inspect(reason)}")
+      %{}
+  end
+
   defp rebuild_input_lookup(%State{subscribed_ports: old_ports} = state) do
     devices = SerialConnection.list_devices()
 
@@ -250,11 +259,43 @@ defmodule Trenino.Train.ButtonController do
 
     # PubSub subscriptions outlive a device disconnect, so a port that comes
     # back must not be subscribed a second time.
-    new_ports
-    |> MapSet.difference(old_ports)
-    |> Enum.each(&ConfigurationManager.subscribe_input_values/1)
+    added = MapSet.difference(new_ports, old_ports)
+    Enum.each(added, &ConfigurationManager.subscribe_input_values/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
+    |> apply_cached_inputs(added)
+  end
+
+  # A device resends its held switches on connect, which can reach
+  # ConfigurationManager before this controller subscribes, and presses that
+  # came in while no train was active were dropped. So the cache is applied
+  # when a port is first subscribed and when a train becomes active, inline so a
+  # live update in the mailbox (older, or followed by a newer one) wins.
+  # Only simple bindings: their press only sets a value, while a momentary,
+  # sequence or keystroke press would act as if pressed just now.
+  # Detection re-announces a train after it is edited; that is not a new train.
+  defp same_train?(%{id: id}, %{id: id}), do: true
+  defp same_train?(_old, _new), do: false
+
+  # Not on a reload of the same train: the simulator may have been moved on
+  # purpose since, and saving a binding must not snap it back.
+  defp apply_cached_inputs(%State{} = state),
+    do: apply_cached_inputs(state, state.subscribed_ports)
+
+  defp apply_cached_inputs(%State{} = state, ports) do
+    for port <- ports, {pin, 1} <- cached_input_values(port), reduce: state do
+      acc -> apply_held_press(acc, port, pin)
+    end
+  end
+
+  defp apply_held_press(%State{} = state, port, pin) do
+    with {:ok, input_id} <- Map.fetch(state.input_lookup, {port, pin}),
+         {:ok, %{mode: :simple}} <- Map.fetch(state.binding_lookup, input_id),
+         {:ok, new_state} <- handle_input_update(state, port, pin, 1) do
+      new_state
+    else
+      _ -> state
+    end
   end
 
   defp add_device_button_inputs(device_conn, {lookup, ports}) do
