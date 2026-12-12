@@ -43,7 +43,8 @@ defmodule Trenino.Firmware.UploadManager do
             upload_id: String.t(),
             port: String.t(),
             environment: String.t(),
-            firmware_file_id: integer(),
+            firmware_file_id: integer() | nil,
+            firmware_path: String.t() | nil,
             touch?: boolean(),
             status: :queued | :running,
             task_ref: reference() | nil,
@@ -107,6 +108,19 @@ defmodule Trenino.Firmware.UploadManager do
   end
 
   @doc """
+  Start a firmware upload of an image file that is not a release's, such as
+  a master build in dev mode (`Trenino.Firmware.MasterBuild`). Runs, queues
+  and reports like `start_upload/3`; its history entry has no firmware file.
+  """
+  @spec start_upload_from_path(String.t(), String.t(), String.t()) ::
+          {:ok, String.t()} | {:error, term()}
+  def start_upload_from_path(port, environment, path) do
+    GenServer.call(__MODULE__, {:start_upload_path, port, environment, path}, :infinity)
+  catch
+    :exit, {reason, {GenServer, :call, _args}} -> {:error, reason}
+  end
+
+  @doc """
   Cancel an upload, running or queued.
   """
   @spec cancel_upload(String.t()) :: :ok | {:error, :not_found}
@@ -146,15 +160,11 @@ defmodule Trenino.Firmware.UploadManager do
 
   @impl true
   def handle_call({:start_upload, port, environment, firmware_file_id}, _from, %State{} = state) do
-    with :ok <- check_port_free(state, port),
-         {:ok, file} <- Firmware.get_firmware_file(firmware_file_id, preload: [:firmware_release]),
-         :ok <- verify_firmware_downloaded(file),
-         {:ok, upload, state} <-
-           queue_or_launch(state, new_upload(port, environment, firmware_file_id), file) do
-      {:reply, {:ok, upload.upload_id}, state}
-    else
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
+    request_upload(state, port, new_upload(port, environment, {:file, firmware_file_id}))
+  end
+
+  def handle_call({:start_upload_path, port, environment, path}, _from, %State{} = state) do
+    request_upload(state, port, new_upload(port, environment, {:path, path}))
   end
 
   @impl true
@@ -231,7 +241,29 @@ defmodule Trenino.Firmware.UploadManager do
 
   # Private functions
 
-  defp queue_or_launch(%State{} = state, upload, file) do
+  defp request_upload(%State{} = state, port, upload) do
+    with :ok <- check_port_free(state, port),
+         {:ok, path} <- resolve_path(upload),
+         {:ok, upload, state} <- queue_or_launch(state, upload, path) do
+      {:reply, {:ok, upload.upload_id}, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  # The image to flash: a release's downloaded file, or a file given by path.
+  defp resolve_path(%{firmware_path: path}) when is_binary(path) do
+    if File.regular?(path), do: {:ok, path}, else: {:error, :firmware_not_downloaded}
+  end
+
+  defp resolve_path(%{firmware_file_id: firmware_file_id}) do
+    with {:ok, file} <- Firmware.get_firmware_file(firmware_file_id, preload: [:firmware_release]),
+         :ok <- verify_firmware_downloaded(file) do
+      {:ok, FilePath.firmware_path(file)}
+    end
+  end
+
+  defp queue_or_launch(%State{} = state, upload, path) do
     if upload.touch? and touch_busy?(state) do
       broadcast({:upload_queued, upload.upload_id, upload.port, upload.environment})
       Logger.info("Queued firmware upload #{upload.upload_id} to #{upload.port} behind another")
@@ -243,7 +275,7 @@ defmodule Trenino.Firmware.UploadManager do
            queue: state.queue ++ [upload.upload_id]
        }}
     else
-      with {:ok, running} <- launch(upload, file) do
+      with {:ok, running} <- launch(upload, path) do
         {:ok, running, put_upload(state, running)}
       end
     end
@@ -255,12 +287,19 @@ defmodule Trenino.Firmware.UploadManager do
       else: :ok
   end
 
-  defp new_upload(port, environment, firmware_file_id) do
+  defp new_upload(port, environment, source) do
+    {firmware_file_id, firmware_path} =
+      case source do
+        {:file, id} -> {id, nil}
+        {:path, path} -> {nil, path}
+      end
+
     %{
       upload_id: generate_upload_id(),
       port: port,
       environment: environment,
       firmware_file_id: firmware_file_id,
+      firmware_path: firmware_path,
       touch?: touch_board?(environment),
       status: :queued,
       task_ref: nil,
@@ -336,10 +375,8 @@ defmodule Trenino.Firmware.UploadManager do
     upload = Map.fetch!(state.uploads, upload_id)
     state = %State{state | queue: rest}
 
-    with {:ok, file} <-
-           Firmware.get_firmware_file(upload.firmware_file_id, preload: [:firmware_release]),
-         :ok <- verify_firmware_downloaded(file),
-         {:ok, running} <- launch(upload, file) do
+    with {:ok, path} <- resolve_path(upload),
+         {:ok, running} <- launch(upload, path) do
       put_upload(state, running)
     else
       {:error, reason} ->
@@ -349,7 +386,7 @@ defmodule Trenino.Firmware.UploadManager do
     end
   end
 
-  defp launch(upload, %FirmwareFile{} = file) do
+  defp launch(upload, path) when is_binary(path) do
     %{upload_id: upload_id, port: port, environment: environment} = upload
 
     with {:ok, release_token} <- Connection.request_upload_access(port) do
@@ -366,7 +403,7 @@ defmodule Trenino.Firmware.UploadManager do
       # doesn't propagate an exit signal to this GenServer.
       task =
         Task.Supervisor.async_nolink(Trenino.TaskSupervisor, fn ->
-          run_upload(upload_id, port, environment, file)
+          run_upload(upload_id, port, environment, path)
         end)
 
       # Schedule timeout
@@ -398,13 +435,12 @@ defmodule Trenino.Firmware.UploadManager do
       :ok
   end
 
-  defp run_upload(upload_id, port, environment, file) do
+  defp run_upload(upload_id, port, environment, path) do
     progress_callback = fn percent, message ->
       broadcast({:upload_progress, upload_id, percent, message})
     end
 
-    file_path = FilePath.firmware_path(file)
-    Uploader.upload(port, environment, file_path, progress_callback)
+    Uploader.upload(port, environment, path, progress_callback)
   end
 
   defp verify_firmware_downloaded(%FirmwareFile{} = file) do

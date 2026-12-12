@@ -23,6 +23,9 @@ defmodule Trenino.Firmware do
   defdelegate start_upload(port, environment, firmware_file_id),
     to: Trenino.Firmware.UploadManager
 
+  defdelegate start_upload_from_path(port, environment, path),
+    to: Trenino.Firmware.UploadManager
+
   defdelegate cancel_upload(upload_id), to: Trenino.Firmware.UploadManager
   defdelegate subscribe_uploads(), to: Trenino.Firmware.UploadManager
   defdelegate current_uploads(), to: Trenino.Firmware.UploadManager

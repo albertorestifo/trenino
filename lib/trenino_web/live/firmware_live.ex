@@ -8,14 +8,17 @@ defmodule TreninoWeb.FirmwareLive do
     without choosing the board when the device's board is known
   - Upload a release to a port, choosing the board when it is not known
   - View upload history
+  - In dev mode only, flash firmware built from the latest master
+    (`Trenino.Firmware.MasterBuild`) to connected devices
   """
 
   use TreninoWeb, :live_view
 
   require Logger
 
+  alias Trenino.DevMode
   alias Trenino.Firmware
-  alias Trenino.Firmware.{Compatibility, DeviceRegistry, DeviceUpdate, FirmwareFile}
+  alias Trenino.Firmware.{Compatibility, DeviceRegistry, DeviceUpdate, FirmwareFile, MasterBuild}
   alias Trenino.Serial.Connection
 
   @impl true
@@ -45,13 +48,27 @@ defmodule TreninoWeb.FirmwareLive do
      |> assign(:serial_ports, [])
      |> assign(:listing_ports, false)
      |> assign(:relist_ports, false)
+     |> assign(:dev_mode, DevMode.enabled?())
+     |> assign(:master_build, nil)
+     |> assign(:master_error, nil)
+     |> assign(:fetching_master, false)
      |> then(fn socket ->
        if connected?(socket) do
-         refresh_serial_ports(socket)
+         socket |> refresh_serial_ports() |> fetch_master_build()
        else
          socket
        end
      end)}
+  end
+
+  # Dev mode only: the master build's manifest, fetched on mount and on demand.
+  defp fetch_master_build(%{assigns: %{dev_mode: false}} = socket), do: socket
+  defp fetch_master_build(%{assigns: %{fetching_master: true}} = socket), do: socket
+
+  defp fetch_master_build(socket) do
+    socket
+    |> assign(fetching_master: true, master_error: nil)
+    |> start_async(:fetch_master, &MasterBuild.fetch/0)
   end
 
   # Listing ports runs the circuits_uart helper, which can block for up to 5s
@@ -77,6 +94,23 @@ defmodule TreninoWeb.FirmwareLive do
   def handle_async(:serial_ports, {:exit, reason}, socket) do
     Logger.warning("Listing serial ports failed: #{inspect(reason)}")
     {:noreply, serial_ports_listed(socket)}
+  end
+
+  def handle_async(:fetch_master, result, socket) do
+    socket = assign(socket, :fetching_master, false)
+
+    case result do
+      {:ok, {:ok, %MasterBuild{} = build}} ->
+        {:noreply, assign(socket, master_build: build, master_error: nil)}
+
+      {:ok, {:error, reason}} ->
+        Logger.warning("Fetching the master firmware build failed: #{inspect(reason)}")
+        {:noreply, assign(socket, :master_error, MasterBuild.error_message(reason))}
+
+      {:exit, reason} ->
+        Logger.warning("Fetching the master firmware build failed: #{inspect(reason)}")
+        {:noreply, assign(socket, :master_error, MasterBuild.error_message(reason))}
+    end
   end
 
   def handle_async({:start_upload, port, origin}, result, socket) do
@@ -416,12 +450,38 @@ defmodule TreninoWeb.FirmwareLive do
   end
 
   @impl true
+  def handle_event("fetch_master", _, socket) do
+    {:noreply, fetch_master_build(socket)}
+  end
+
+  # The board comes from the device when it is known, or from the form when
+  # the user chose it.
+  @impl true
+  def handle_event("flash_master", %{"port" => port} = params, socket) do
+    environment =
+      case params do
+        %{"environment" => env} when is_binary(env) and env != "" -> env
+        _ -> master_board(socket.assigns.nav_devices, port)
+      end
+
+    {:noreply, start_master_upload(socket, port, environment)}
+  end
+
+  @impl true
   def handle_event("toggle_older_releases", _, socket) do
     {:noreply, assign(socket, :show_older_releases, !socket.assigns.show_older_releases)}
   end
 
-  # A serial port that stops answering is a device problem, not an app error.
-  @device_unavailable_reasons [:port_timed_out, :timeout, :noproc]
+  # A serial port that stops answering is a device problem, not an app error,
+  # and so is a master build that is missing, being replaced or unreachable.
+  @device_unavailable_reasons [
+    :port_timed_out,
+    :timeout,
+    :noproc,
+    :not_published,
+    :no_image_for_board,
+    :checksum_mismatch
+  ]
 
   defp log_upload_start_failure(reason) when reason in @device_unavailable_reasons do
     Logger.warning("Firmware upload could not start: #{inspect(reason)}")
@@ -465,6 +525,51 @@ defmodule TreninoWeb.FirmwareLive do
       end)
     else
       {:error, reason} -> upload_start_failed(socket, port, origin, reason)
+    end
+  end
+
+  # Dev mode only. Flashes the master build, downloaded on demand, through the
+  # same placeholder, queue and progress reporting as a release update.
+  defp start_master_upload(%{assigns: %{dev_mode: false}} = socket, _port, _environment),
+    do: socket
+
+  defp start_master_upload(socket, port, environment) do
+    build = socket.assigns.master_build
+
+    with :ok <- check_not_uploading(socket.assigns.active_uploads, port),
+         :ok <- check_master_image(build, environment) do
+      placeholder = %{
+        port: port,
+        environment: environment,
+        device: captured_device(socket.assigns.nav_devices, port),
+        status: :running,
+        percent: 0,
+        message: "Downloading master build #{MasterBuild.short_commit(build)}...",
+        starting: true,
+        cancel?: false
+      }
+
+      socket
+      |> update(:active_uploads, &Map.put(&1, starting_id(port), placeholder))
+      |> update(:device_errors, &Map.delete(&1, port))
+      |> start_async({:start_upload, port, :device}, fn ->
+        download_master_and_start(build, port, environment)
+      end)
+    else
+      {:error, reason} -> upload_start_failed(socket, port, :device, reason)
+    end
+  end
+
+  defp check_master_image(nil, _environment), do: {:error, :not_published}
+  defp check_master_image(_build, nil), do: {:error, :no_board}
+
+  defp check_master_image(%MasterBuild{images: images}, environment) do
+    if Map.has_key?(images, environment), do: :ok, else: {:error, :no_image_for_board}
+  end
+
+  defp download_master_and_start(build, port, environment) do
+    with {:ok, path} <- MasterBuild.download(build, environment) do
+      Firmware.start_upload_from_path(port, environment, path)
     end
   end
 
@@ -518,6 +623,12 @@ defmodule TreninoWeb.FirmwareLive do
 
   defp start_error_message(:upload_in_progress),
     do: "This device is already being updated."
+
+  defp start_error_message(:no_board), do: "Choose the board first."
+
+  defp start_error_message(reason)
+       when reason in [:not_published, :no_image_for_board, :checksum_mismatch],
+       do: MasterBuild.error_message(reason)
 
   defp start_error_message(_reason),
     do: "The upload could not start. Check that the device is still connected, then try again."
@@ -671,6 +782,15 @@ defmodule TreninoWeb.FirmwareLive do
     |> Enum.map(&DeviceUpdate.plan(&1, release))
   end
 
+  # The board a master build is flashed for without asking: the device's own
+  # (reported, or recognized from its USB id).
+  defp master_board(devices, port) do
+    case Enum.find(devices, &(&1.port == port and &1.status in [:connected, :uploading])) do
+      %{board: board} when is_binary(board) -> board
+      _ -> nil
+    end
+  end
+
   defp updatable?(%DeviceUpdate{} = plan, uploads) do
     plan.outdated? and DeviceUpdate.board_known?(plan) and
       upload_for_port(uploads, plan.port) == nil
@@ -762,6 +882,17 @@ defmodule TreninoWeb.FirmwareLive do
             {if @checking_updates, do: "Checking...", else: "Check for Updates"}
           </button>
         </header>
+
+        <.master_section
+          :if={@dev_mode}
+          build={@master_build}
+          error={@master_error}
+          fetching={@fetching_master}
+          devices={master_devices(@nav_devices)}
+          device_names={@nav_device_names}
+          uploads={@active_uploads}
+          device_errors={@device_errors}
+        />
 
         <.empty_releases :if={Enum.empty?(@releases)} checking={@checking_updates} />
 
@@ -941,6 +1072,198 @@ defmodule TreninoWeb.FirmwareLive do
               <.status_chip kind={:muted} label="Version unknown" />
             <% true -> %>
               <.status_chip kind={:ok} label="Up to date" />
+          <% end %>
+        </div>
+      </div>
+      <div :if={@upload} class="mt-3">
+        <p class="text-xs flex items-center gap-1.5" role="status" aria-live="polite">
+          <.icon
+            :if={elem(@upload, 1).status == :running}
+            name="hero-arrow-path-mini"
+            class="w-4 h-4 shrink-0 motion-safe:animate-spin"
+          />
+          {elem(@upload, 1).message}
+        </p>
+        <progress
+          :if={elem(@upload, 1).status == :running and elem(@upload, 1).percent > 0}
+          class="progress progress-primary w-full mt-1"
+          value={elem(@upload, 1).percent}
+          max="100"
+        ></progress>
+      </div>
+      <p :if={@error && !@upload} class="text-xs text-error mt-2">{@error}</p>
+    </div>
+    """
+  end
+
+  defp master_devices(devices) do
+    devices
+    |> Enum.filter(&(&1.status in [:connected, :uploading]))
+    |> Enum.sort_by(& &1.port)
+  end
+
+  attr :build, :any, required: true, doc: "MasterBuild, or nil before it is fetched"
+  attr :error, :string, default: nil
+  attr :fetching, :boolean, required: true
+  attr :devices, :list, required: true
+  attr :device_names, :map, required: true
+  attr :uploads, :map, required: true
+  attr :device_errors, :map, required: true
+
+  # Dev mode only: flash firmware built from the latest master instead of a
+  # release, to test upcoming firmware changes on hardware.
+  defp master_section(assigns) do
+    board_options =
+      if assigns.build do
+        assigns.build.images
+        |> Map.values()
+        |> Enum.map(&{&1.display_name, &1.environment})
+        |> Enum.sort()
+      else
+        []
+      end
+
+    assigns = assign(assigns, :board_options, board_options)
+
+    ~H"""
+    <section
+      id="master-firmware"
+      class="mb-8 border border-dashed border-warning/60 rounded-xl p-5 bg-base-200"
+    >
+      <div class="flex items-start justify-between gap-4">
+        <div>
+          <div class="flex items-center gap-2">
+            <h2 class="text-xl font-semibold">Master build</h2>
+            <span class="badge badge-warning badge-soft badge-sm">Dev mode</span>
+          </div>
+          <p class="text-sm text-muted mt-1">
+            Firmware built from the latest trenino_firmware master, for testing upcoming changes.
+          </p>
+        </div>
+        <button
+          id="fetch-master"
+          phx-click="fetch_master"
+          disabled={@fetching}
+          class="btn btn-outline btn-sm shrink-0"
+        >
+          <.icon
+            name="hero-arrow-path"
+            class={if @fetching, do: "w-4 h-4 motion-safe:animate-spin", else: "w-4 h-4"}
+          />
+          {if @fetching, do: "Fetching...", else: "Fetch latest"}
+        </button>
+      </div>
+
+      <p :if={@error} id="master-error" class="text-sm text-error mt-3">{@error}</p>
+
+      <div :if={@build} class="mt-3">
+        <p id="master-build-info" class="text-xs text-muted flex flex-wrap gap-x-2">
+          <span class="font-mono">v{@build.version}</span>
+          <a
+            href={MasterBuild.commit_url(@build)}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="link font-mono"
+          >
+            {MasterBuild.short_commit(@build)}
+          </a>
+          <span :if={@build.commit_title} class="truncate max-w-md">{@build.commit_title}</span>
+          <span :if={@build.build_date}>
+            built {Calendar.strftime(@build.build_date, "%B %d, %H:%M UTC")}
+          </span>
+        </p>
+
+        <p :if={@devices == []} class="text-sm text-muted mt-4">
+          Connect a device to flash it.
+        </p>
+
+        <div
+          :if={@devices != []}
+          class="mt-4 border border-base-300 rounded-xl bg-base-100 divide-y divide-base-300"
+        >
+          <.master_device_row
+            :for={device <- @devices}
+            device={device}
+            name={device_name(@devices, @device_names, device.port)}
+            build={@build}
+            board_options={@board_options}
+            upload={upload_for_port(@uploads, device.port)}
+            error={get_in(@device_errors, [device.port, :message])}
+          />
+        </div>
+      </div>
+    </section>
+    """
+  end
+
+  attr :device, :map, required: true
+  attr :name, :string, default: nil
+  attr :build, MasterBuild, required: true
+  attr :board_options, :list, required: true
+  attr :upload, :any, required: true
+  attr :error, :string, default: nil
+
+  defp master_device_row(assigns) do
+    board = assigns.device.board
+
+    assigns =
+      assigns
+      |> assign(:board_name, board && DeviceUpdate.board_name(board))
+      |> assign(:has_image, is_binary(board) and Map.has_key?(assigns.build.images, board))
+
+    ~H"""
+    <div id={"master-device-#{@device.port}"} class="p-4">
+      <div class="flex items-start justify-between gap-4">
+        <div class="min-w-0">
+          <p class="font-medium truncate">{@name || @device.port}</p>
+          <p class="text-xs text-muted mt-1 flex flex-wrap gap-x-2">
+            <span :if={@name} class="font-mono">{@device.port}</span>
+            <span :if={@device.device_version} class="font-mono">v{@device.device_version}</span>
+            <span :if={@board_name}>{@board_name}</span>
+            <span :if={!@board_name}>Board not known</span>
+          </p>
+        </div>
+        <div class="shrink-0 flex items-center gap-2">
+          <%= cond do %>
+            <% @upload -> %>
+              <button
+                phx-click="cancel_upload"
+                phx-value-upload-id={elem(@upload, 0)}
+                class="btn btn-ghost btn-xs"
+                aria-label={"Cancel flashing #{@name || @device.port}"}
+              >
+                Cancel
+              </button>
+            <% @has_image -> %>
+              <button
+                phx-click="flash_master"
+                phx-value-port={@device.port}
+                class="btn btn-warning btn-outline btn-sm"
+              >
+                Flash master {MasterBuild.short_commit(@build)}
+              </button>
+            <% @board_name -> %>
+              <.status_chip kind={:warn} label="No master image for this board" />
+            <% true -> %>
+              <form
+                id={"master-board-#{@device.port}"}
+                phx-submit="flash_master"
+                class="flex items-center gap-2"
+              >
+                <input type="hidden" name="port" value={@device.port} />
+                <select
+                  name="environment"
+                  class="select select-bordered select-sm"
+                  aria-label={"Board of #{@name || @device.port}"}
+                  required
+                >
+                  <option value="" disabled selected>Choose board</option>
+                  <option :for={{label, value} <- @board_options} value={value}>{label}</option>
+                </select>
+                <button type="submit" class="btn btn-warning btn-outline btn-sm">
+                  Flash master
+                </button>
+              </form>
           <% end %>
         </div>
       </div>
