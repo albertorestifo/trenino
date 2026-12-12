@@ -284,12 +284,6 @@ defmodule Trenino.Train.LeverController do
 
   # Input value updates
   @impl true
-  # A value the port reported before this controller subscribed (a lever's
-  # position at connect). Applying a position again is harmless.
-  def handle_info({:replay_input, port, pin, raw_value}, %State{} = state) do
-    {:noreply, apply_input_update(state, port, pin, raw_value)}
-  end
-
   def handle_info({:input_value_updated, port, pin, raw_value}, %State{} = state) do
     {:noreply, apply_input_update(state, port, pin, raw_value)}
   end
@@ -317,17 +311,6 @@ defmodule Trenino.Train.LeverController do
 
   # Private Functions
 
-  # Values that arrived before the subscription (the state a device resends
-  # on connect) are only in the cache, so replay them after this message,
-  # once the bindings are loaded.
-  defp subscribe_and_replay(port) do
-    ConfigurationManager.subscribe_input_values(port)
-
-    for {pin, value} <- cached_input_values(port) do
-      send(self(), {:replay_input, port, pin, value})
-    end
-  end
-
   defp cached_input_values(port) do
     ConfigurationManager.get_input_values(port)
   catch
@@ -348,11 +331,23 @@ defmodule Trenino.Train.LeverController do
 
     # PubSub subscriptions outlive a device disconnect, so a port that comes
     # back must not be subscribed a second time.
-    new_ports
-    |> MapSet.difference(old_ports)
-    |> Enum.each(&subscribe_and_replay/1)
+    added = MapSet.difference(new_ports, old_ports)
+    Enum.each(added, &ConfigurationManager.subscribe_input_values/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
+    |> apply_cached_inputs(added)
+  end
+
+  # A device resends its levers' positions on connect, which can reach
+  # ConfigurationManager before this controller subscribes, and values that
+  # came in while no train was active were dropped. So the cache is applied
+  # when a port is first subscribed and whenever bindings load. Applied
+  # inline: a live update already in the mailbox is older than the cache or
+  # followed by a newer one, so the last value applied is the latest.
+  defp apply_cached_inputs(%State{} = state, ports) do
+    for port <- ports, {pin, value} <- cached_input_values(port), reduce: state do
+      acc -> apply_input_update(acc, port, pin, value)
+    end
   end
 
   defp add_device_inputs(device_conn, {lookup, ports}) do
@@ -414,6 +409,7 @@ defmodule Trenino.Train.LeverController do
         held: Map.take(state.held, lever_ids),
         positions: Map.take(state.positions, lever_ids)
     }
+    |> apply_cached_inputs(state.subscribed_ports)
   end
 
   # The control a sweep registers. TSW sweeps the control behind

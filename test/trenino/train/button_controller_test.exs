@@ -909,13 +909,16 @@ defmodule Trenino.Train.ButtonControllerTest do
       end)
 
       Mimic.stub(Trenino.Serial.Connection, :subscribe, fn -> :ok end)
+      # The device connects before any train is active: its presses are
+      # dropped then and applied when the train loads.
       Mimic.stub(Trenino.Serial.Connection, :list_devices, fn -> [] end)
       controller = start_supervised!(ButtonController)
-      send(controller, {:train_changed, train})
 
       Mimic.stub(Trenino.Serial.Connection, :list_devices, fn -> [device_conn] end)
       send(controller, {:devices_updated, [device_conn]})
-      ButtonController.get_state()
+      assert ButtonController.get_state().last_sent_values == %{}
+
+      send(controller, {:train_changed, train})
       state = ButtonController.get_state()
 
       assert state.last_sent_values[light.id] == 1.0

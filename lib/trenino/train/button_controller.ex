@@ -198,23 +198,6 @@ defmodule Trenino.Train.ButtonController do
 
   # Input value updates
   @impl true
-  # A switch the port reported held before this controller subscribed. Only
-  # simple bindings are replayed: their press only sets a value, while a
-  # momentary, sequence or keystroke press would act as if pressed just now.
-  def handle_info({:replay_input, port, pin, 1 = raw_value}, %State{} = state) do
-    with {:ok, input_id} <- Map.fetch(state.input_lookup, {port, pin}),
-         {:ok, %{mode: :simple}} <- Map.fetch(state.binding_lookup, input_id),
-         {:ok, new_state} <- handle_input_update(state, port, pin, raw_value) do
-      {:noreply, new_state}
-    else
-      _ -> {:noreply, state}
-    end
-  end
-
-  def handle_info({:replay_input, _port, _pin, _raw_value}, %State{} = state) do
-    {:noreply, state}
-  end
-
   def handle_info({:input_value_updated, port, pin, raw_value}, %State{} = state) do
     case handle_input_update(state, port, pin, raw_value) do
       {:ok, new_state} -> {:noreply, new_state}
@@ -255,17 +238,6 @@ defmodule Trenino.Train.ButtonController do
 
   # Private Functions
 
-  # Values that arrived before the subscription (the state a device resends
-  # on connect) are only in the cache, so replay them after this message,
-  # once the bindings are loaded.
-  defp subscribe_and_replay(port) do
-    ConfigurationManager.subscribe_input_values(port)
-
-    for {pin, value} <- cached_input_values(port) do
-      send(self(), {:replay_input, port, pin, value})
-    end
-  end
-
   defp cached_input_values(port) do
     ConfigurationManager.get_input_values(port)
   catch
@@ -286,11 +258,34 @@ defmodule Trenino.Train.ButtonController do
 
     # PubSub subscriptions outlive a device disconnect, so a port that comes
     # back must not be subscribed a second time.
-    new_ports
-    |> MapSet.difference(old_ports)
-    |> Enum.each(&subscribe_and_replay/1)
+    added = MapSet.difference(new_ports, old_ports)
+    Enum.each(added, &ConfigurationManager.subscribe_input_values/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
+    |> apply_cached_inputs(added)
+  end
+
+  # A device resends its held switches on connect, which can reach
+  # ConfigurationManager before this controller subscribes, and presses that
+  # came in while no train was active were dropped. So the cache is applied
+  # when a port is first subscribed and whenever bindings load, inline so a
+  # live update in the mailbox (older, or followed by a newer one) wins.
+  # Only simple bindings: their press only sets a value, while a momentary,
+  # sequence or keystroke press would act as if pressed just now.
+  defp apply_cached_inputs(%State{} = state, ports) do
+    for port <- ports, {pin, 1} <- cached_input_values(port), reduce: state do
+      acc -> apply_held_press(acc, port, pin)
+    end
+  end
+
+  defp apply_held_press(%State{} = state, port, pin) do
+    with {:ok, input_id} <- Map.fetch(state.input_lookup, {port, pin}),
+         {:ok, %{mode: :simple}} <- Map.fetch(state.binding_lookup, input_id),
+         {:ok, new_state} <- handle_input_update(state, port, pin, 1) do
+      new_state
+    else
+      _ -> state
+    end
   end
 
   defp add_device_button_inputs(device_conn, {lookup, ports}) do
@@ -340,6 +335,7 @@ defmodule Trenino.Train.ButtonController do
     )
 
     %{state | active_train: train, binding_lookup: binding_lookup, last_sent_values: %{}}
+    |> apply_cached_inputs(state.subscribed_ports)
   end
 
   defp build_binding_info(%ButtonInputBinding{} = binding) do

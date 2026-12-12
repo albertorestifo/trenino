@@ -38,6 +38,9 @@ defmodule Trenino.Serial.Connection do
   @default_call_timeout_ms 5_000
   # How long stopping a worker waits for its UART process to exit.
   @uart_close_timeout_ms 2_000
+  # The polite close before a worker is stopped; with the wait above, well
+  # under the 5 s callers give list_devices.
+  @uart_polite_close_ms 1_000
   # Safety net for list_ports/0. The helper's own 5s timeout starts only once
   # its port has opened, and opening it can itself take seconds while
   # antivirus scans the executable, so leave plenty of room for both.
@@ -612,10 +615,20 @@ defmodule Trenino.Serial.Connection do
     end
   end
 
+  # Bounded: a close waits behind writes queued to a device that stopped
+  # reading, and Connection must keep answering. On timeout the kill that
+  # follows closes the port as before.
   defp close_uart(uart) when is_pid(uart) do
-    UART.close(uart)
-  catch
-    :exit, _reason -> :ok
+    {closer, ref} = spawn_monitor(fn -> UART.close(uart) end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^closer, _reason} -> :ok
+    after
+      @uart_polite_close_ms ->
+        Process.exit(closer, :kill)
+        Process.demonitor(ref, [:flush])
+        :ok
+    end
   end
 
   defp close_uart(_uart), do: :ok
