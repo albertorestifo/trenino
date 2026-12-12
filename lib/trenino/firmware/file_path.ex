@@ -7,6 +7,7 @@ defmodule Trenino.Firmware.FilePath do
   """
 
   alias Trenino.Firmware.{BoardConfig, FirmwareFile, FirmwareRelease}
+  alias Trenino.Paths
 
   # Read at compile time: Mix is not available in a running release.
   @mix_env Mix.env()
@@ -28,17 +29,9 @@ defmodule Trenino.Firmware.FilePath do
 
   @doc false
   @spec cache_dir(atom(), {atom(), atom()}) :: String.t()
-  def cache_dir(:prod, os_type) do
-    # Lower case on Linux, as for the data directory in config/runtime.exs.
-    name = if match?({:unix, os} when os != :darwin, os_type), do: "trenino", else: "Trenino"
-    Path.join(:filename.basedir(:user_cache, name, %{os: basedir_os(os_type)}), "firmware")
-  end
+  def cache_dir(:prod, os_type), do: Path.join(Paths.cache_dir(os_type), "firmware")
 
   def cache_dir(_mix_env, _os_type), do: Application.app_dir(:trenino, "priv/firmware_cache")
-
-  defp basedir_os({:win32, _}), do: :windows
-  defp basedir_os({:unix, :darwin}), do: :darwin
-  defp basedir_os({:unix, _}), do: :linux
 
   @doc """
   Ensure the firmware cache directory exists.

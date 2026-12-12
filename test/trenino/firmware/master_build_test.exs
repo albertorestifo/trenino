@@ -156,6 +156,18 @@ defmodule Trenino.Firmware.MasterBuildTest do
       assert File.read!(path) == @image
     end
 
+    test "removes the board's images of older master builds" do
+      old = Path.join(FilePath.cache_dir(), "master-0000000_uno.hex")
+      other_board = Path.join(FilePath.cache_dir(), "master-0000000_leonardo.hex")
+      File.mkdir_p!(FilePath.cache_dir())
+      File.write!(old, "old")
+      File.write!(other_board, "old")
+
+      assert {:ok, _path} = MasterBuild.download(build(), "uno")
+      refute File.exists?(old)
+      assert File.exists?(other_board)
+    end
+
     test "uses an intact cached copy without downloading again" do
       build = build()
       assert {:ok, path} = MasterBuild.download(build, "uno")

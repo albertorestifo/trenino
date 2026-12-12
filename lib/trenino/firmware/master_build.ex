@@ -182,6 +182,7 @@ defmodule Trenino.Firmware.MasterBuild do
       result =
         with :ok <- File.write(partial, body),
              :ok <- File.rename(partial, path) do
+          remove_older_images(path, image)
           {:ok, path}
         else
           {:error, reason} -> {:error, {:cache_dir_error, reason}}
@@ -190,6 +191,14 @@ defmodule Trenino.Firmware.MasterBuild do
       File.rm(partial)
       result
     end
+  end
+
+  # Master builds change with every push; keep only the newest per board.
+  defp remove_older_images(path, %Image{environment: env}) do
+    Path.join(FilePath.cache_dir(), "master-*_#{env}.*")
+    |> Path.wildcard()
+    |> Enum.reject(&(&1 == path or String.contains?(&1, ".part-")))
+    |> Enum.each(&File.rm/1)
   end
 
   defp verify(body, sha256) do

@@ -38,8 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A garbled or oversized serial frame is dropped instead of growing without limit.
 - Downloaded firmware is kept in your system's cache folder (`~/Library/Caches/Trenino`
   on macOS, `%LOCALAPPDATA%\Trenino\Cache` on Windows, `~/.cache/trenino` on Linux)
-  instead of inside the installed app, where it was lost on every update and could fail
-  to save.
+  instead of a folder that each app update replaced, so it was downloaded again after
+  every update.
 
 - SimRail with the TreninoBridge mod no longer fails to start after a SimRail update.
   TreninoInteropGuard locked a file that MelonLoader has to replace after each game
