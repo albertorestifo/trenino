@@ -229,6 +229,45 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
       assert has_element?(view, "button", "Start Detection")
     end
 
+    test "a keystroke chosen after a detected endpoint survives a reconnect", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      browse_to_drive_handle(view, element)
+
+      send(
+        view.pid,
+        {:api_explorer_button_detected,
+         %{endpoint: "Physics_Input_General.drive_handle", suggested_on: 1.0, suggested_off: 0.0}}
+      )
+
+      assert_test_step(view)
+
+      view
+      |> element("#button-binding-fields-form")
+      |> render_change(%{"binding_mode" => "keystroke"})
+
+      view |> element("button[phx-click='start_keystroke_capture']") |> render_click()
+
+      view
+      |> element("#keystroke-capture")
+      |> render_hook("keystroke_captured", %{"keystroke" => "CTRL+Q"})
+
+      assert render(view) =~ "CTRL+Q"
+
+      {:ok, new_handle} = SimRail.connect(%{url: "http://127.0.0.1:31275", api_key: "new"})
+
+      send(
+        view.pid,
+        {:simulator_status_changed,
+         %ConnectionState{status: :connected, backend: SimRail, client: new_handle}}
+      )
+
+      assert render(view) =~ "CTRL+Q"
+    end
+
     test "going back keeps the wizard browsing when the connection updates", %{
       conn: conn,
       train: train,
