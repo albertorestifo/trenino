@@ -114,11 +114,12 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     |> assign(:explorer_event, nil)
   end
 
-  defp handle_explorer_event(%{explorer_event: {:select, field, path}}, socket) do
-    manual_selections = Map.put(socket.assigns.manual_selections, field, path)
-
+  # A path picked in the explorer (its list or "Select This Path") becomes the
+  # button's endpoint. SimRail offers no detection card, so this is its only way on.
+  defp handle_explorer_event(%{explorer_event: {:select, _field, path}}, socket) do
     socket
-    |> assign(:manual_selections, manual_selections)
+    |> assign(:detected_endpoints, %{endpoint: path})
+    |> assign(:wizard_step, :testing)
     |> check_mapping_complete()
     |> assign(:explorer_event, nil)
   end
@@ -161,7 +162,6 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
     socket
     |> assign(:wizard_step, initial_step)
     |> assign(:detected_endpoints, detected_endpoints)
-    |> assign(:manual_selections, %{})
     |> assign(:mapping_complete, mapping_complete)
     |> assign(:selected_input_id, get_existing_input_id(element))
     |> assign(:on_value, get_existing_on_value(element))

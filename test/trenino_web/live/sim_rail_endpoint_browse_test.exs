@@ -79,4 +79,100 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
     assert has_element?(view, "button[phx-value-node='Physics_Output_EU07']")
     refute render(view) =~ "Auto-Detect Control"
   end
+
+  describe "the button wizard" do
+    setup %{train: train} do
+      {:ok, element} = TrainContext.create_element(train.id, %{name: "Horn", type: :button})
+      %{element: element}
+    end
+
+    defp browse_to_drive_handle(view, element) do
+      # Let the nav hook load the (stubbed) SimRail connection first.
+      render(view)
+      view |> element("#configure-element-#{element.id}") |> render_click()
+      view |> element("button[phx-click='choose_simulator_binding']") |> render_click()
+
+      view
+      |> element("button[phx-click='navigate'][phx-value-node='Physics_Input_General']")
+      |> render_click()
+
+      view |> element("input[name='search']") |> render_keyup(%{"value" => "drive"})
+    end
+
+    defp assert_test_step(view) do
+      refute has_element?(view, "button[phx-value-node='drive_handle']")
+      assert render(view) =~ "Selected Endpoint"
+      assert render(view) =~ "Physics_Input_General.drive_handle"
+    end
+
+    test "selecting a found field from the list moves on to the test step", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      browse_to_drive_handle(view, element)
+
+      view
+      |> element(
+        "button[phx-click='select'][phx-value-path='Physics_Input_General.drive_handle']"
+      )
+      |> render_click()
+
+      assert_test_step(view)
+    end
+
+    test "Select This Path in the preview moves on to the test step", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      browse_to_drive_handle(view, element)
+
+      view
+      |> element("button[phx-click='navigate'][phx-value-node='drive_handle']")
+      |> render_click()
+
+      view |> element("button", "Select This Path") |> render_click()
+
+      assert_test_step(view)
+    end
+
+    test "going back keeps the wizard browsing when the connection updates", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      browse_to_drive_handle(view, element)
+
+      view
+      |> element(
+        "button[phx-click='select'][phx-value-path='Physics_Input_General.drive_handle']"
+      )
+      |> render_click()
+
+      assert_test_step(view)
+      view |> element("button[phx-click='back_to_browsing']") |> render_click()
+
+      # A reconnect hands the wizard a new client and the page's other assigns
+      # again; the earlier selection must not be applied a second time.
+      {:ok, new_handle} = SimRail.connect(%{url: "http://127.0.0.1:31275", api_key: "new"})
+
+      send(
+        view.pid,
+        {:simulator_status_changed,
+         %ConnectionState{
+           status: :connected,
+           backend: SimRail,
+           client: new_handle,
+           last_check: DateTime.utc_now()
+         }}
+      )
+
+      refute render(view) =~ "Selected Endpoint"
+      assert has_element?(view, "button[phx-value-node='Physics_Input_General']")
+    end
+  end
 end

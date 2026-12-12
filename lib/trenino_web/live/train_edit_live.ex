@@ -921,8 +921,16 @@ defmodule TreninoWeb.TrainEditLive do
       socket.assigns.show_lever_setup_wizard ->
         {:noreply, assign(socket, :lever_setup_event, {:select, field, path})}
 
+      # Delivered once: kept in config_wizard_event, the selection would be
+      # applied again whenever the wizard's other assigns change (a reconnect,
+      # new inputs), pulling it back to the test step after "back".
       socket.assigns.show_config_wizard ->
-        {:noreply, assign(socket, :config_wizard_event, {:select, field, path})}
+        send_update(TreninoWeb.ConfigurationWizardComponent,
+          id: "config-wizard",
+          explorer_event: {:select, field, path}
+        )
+
+        {:noreply, assign(socket, :config_wizard_event, nil)}
 
       socket.assigns.show_output_wizard ->
         {:noreply, assign(socket, :output_wizard_event, {:select, field, path})}
