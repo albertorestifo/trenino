@@ -62,6 +62,9 @@ config :trenino, TreninoWeb.Endpoint,
 # Enable dev routes for dashboard and mailbox
 config :trenino, dev_routes: true
 
+# Developer tools, such as flashing firmware built from master (see Trenino.DevMode)
+config :trenino, :dev_mode, true
+
 # Beta features are always on in development (see Trenino.Beta)
 config :trenino, :beta_features, :all
 

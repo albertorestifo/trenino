@@ -16,6 +16,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and the menu warns when they share one.
 - A **Connect** button in the device menu for a controller you disconnected, or for a
   port that Trenino gave up on.
+- For development only: when Trenino runs from source (`mix phx.server`), the Firmware
+  page has a **Master build** section that flashes firmware built from the latest
+  trenino_firmware master, to test upcoming firmware on hardware. Releases never show it.
 
 ### Changed
 
