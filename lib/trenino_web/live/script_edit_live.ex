@@ -30,7 +30,7 @@ defmodule TreninoWeb.ScriptEditLive do
     script_id = String.to_integer(script_id_str)
 
     with {:ok, train} <- TrainContext.get_train(train_id),
-         {:ok, script} <- TrainContext.get_script(script_id) do
+         {:ok, %Script{train_id: ^train_id} = script} <- TrainContext.get_script(script_id) do
       changeset = Script.changeset(script, %{})
 
       {:ok,
@@ -46,7 +46,8 @@ defmodule TreninoWeb.ScriptEditLive do
        |> assign(:outputs, load_outputs())
        |> assign(:show_outputs, false)}
     else
-      {:error, :not_found} ->
+      # A missing train or script, or a script of another train.
+      _ ->
         {:ok,
          socket
          |> put_flash(:error, "That script no longer exists. Pick a train to see its scripts.")

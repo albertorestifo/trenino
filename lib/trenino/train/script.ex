@@ -56,7 +56,10 @@ defmodule Trenino.Train.Script do
     |> validate_length(:name, min: 1, max: 100)
     |> validate_triggers()
     |> foreign_key_constraint(:train_id)
-    |> unique_constraint([:train_id, :name])
+    |> unique_constraint([:train_id, :name],
+      error_key: :name,
+      message: "is already used by another script on this train"
+    )
   end
 
   defp validate_triggers(changeset) do
