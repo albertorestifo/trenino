@@ -23,11 +23,7 @@ defmodule TreninoWeb.FirmwareLiveMasterTest do
     :ok
   end
 
-  defp enable_dev_mode do
-    previous = Application.get_env(:trenino, :dev_mode)
-    Application.put_env(:trenino, :dev_mode, true)
-    on_exit(fn -> Application.put_env(:trenino, :dev_mode, previous) end)
-  end
+  defp enable_dev_mode, do: stub(Trenino.DevMode, :enabled?, fn -> true end)
 
   defp build do
     image = fn env, name ->
@@ -62,6 +58,10 @@ defmodule TreninoWeb.FirmwareLiveMasterTest do
   end
 
   describe "outside dev mode" do
+    test "is off in the test environment (only dev turns it on)" do
+      refute Trenino.DevMode.enabled?()
+    end
+
     test "shows no master section, fetches nothing and ignores flash events", %{conn: conn} do
       reject(&MasterBuild.fetch/1)
       reject(&UploadManager.start_upload_from_path/3)
