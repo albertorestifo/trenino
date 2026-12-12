@@ -7,21 +7,31 @@ defmodule Trenino.Firmware.FilePath do
   """
 
   alias Trenino.Firmware.{BoardConfig, FirmwareFile, FirmwareRelease}
+  alias Trenino.Paths
+
+  # Read at compile time: Mix is not available in a running release.
+  @mix_env Mix.env()
 
   @doc """
   Get the firmware cache directory.
 
-  Uses `~/.trenino/firmware_cache` in production,
-  `priv/firmware_cache` in development.
+  In a release (built with `MIX_ENV=prod`) it is a `firmware` folder in the
+  platform's user cache directory, never inside the installed app:
+
+    * macOS: `~/Library/Caches/Trenino/firmware`
+    * Windows: `%LOCALAPPDATA%\\Trenino\\Cache\\firmware`
+    * Linux: `$XDG_CACHE_HOME/trenino/firmware` (`~/.cache/trenino/firmware`)
+
+  Otherwise it is `priv/firmware_cache`.
   """
   @spec cache_dir() :: String.t()
-  def cache_dir do
-    if Application.get_env(:trenino, :env) == :prod do
-      Path.join([System.user_home!(), ".trenino", "firmware_cache"])
-    else
-      Application.app_dir(:trenino, "priv/firmware_cache")
-    end
-  end
+  def cache_dir, do: cache_dir(@mix_env, :os.type())
+
+  @doc false
+  @spec cache_dir(atom(), {atom(), atom()}) :: String.t()
+  def cache_dir(:prod, os_type), do: Path.join(Paths.cache_dir(os_type), "firmware")
+
+  def cache_dir(_mix_env, _os_type), do: Application.app_dir(:trenino, "priv/firmware_cache")
 
   @doc """
   Ensure the firmware cache directory exists.

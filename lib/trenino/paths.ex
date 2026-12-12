@@ -6,6 +6,11 @@ defmodule Trenino.Paths do
   - macOS: ~/Library/Application Support/Trenino
   - Windows: %APPDATA%/Trenino
   - Linux: ~/.local/share/trenino (or $XDG_DATA_HOME/trenino)
+
+  and for files that can be fetched again (`cache_dir/0`):
+  - macOS: ~/Library/Caches/Trenino
+  - Windows: %LOCALAPPDATA%/Trenino/Cache
+  - Linux: ~/.cache/trenino (or $XDG_CACHE_HOME/trenino)
   """
 
   @app_name "Trenino"
@@ -31,6 +36,22 @@ defmodule Trenino.Paths do
   @spec database_path() :: String.t()
   def database_path do
     Path.join(data_dir(), "#{@app_name_lower}.db")
+  end
+
+  @doc """
+  Returns the platform-specific cache directory, for files that can be
+  fetched again such as downloaded firmware. Not created here.
+  """
+  @spec cache_dir({atom(), atom()}) :: String.t()
+  def cache_dir(os_type \\ :os.type()) do
+    {name, os} =
+      case os_type do
+        {:unix, :darwin} -> {@app_name, :darwin}
+        {:win32, _} -> {@app_name, :windows}
+        {:unix, _} -> {@app_name_lower, :linux}
+      end
+
+    :filename.basedir(:user_cache, name, %{os: os})
   end
 
   defp get_data_dir do
