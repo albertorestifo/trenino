@@ -116,9 +116,24 @@ defmodule TreninoWeb.ConfigurationWizardComponent do
 
   # A path picked in the explorer (its list or "Select This Path") becomes the
   # button's endpoint. SimRail offers no detection card, so this is its only way on.
+  # Value detection belongs to the previous endpoint, so it starts over; a keystroke
+  # or sequence mode left from the type step would hide and drop the endpoint.
   defp handle_explorer_event(%{explorer_event: {:select, _field, path}}, socket) do
+    if socket.assigns.value_detection_status in [:waiting, :detected] do
+      send(self(), :stop_value_polling)
+    end
+
+    binding_mode =
+      if socket.assigns.binding_mode in [:keystroke, :sequence],
+        do: :simple,
+        else: socket.assigns.binding_mode
+
     socket
     |> assign(:detected_endpoints, %{endpoint: path})
+    |> assign(:binding_mode, binding_mode)
+    |> assign(:value_detection_status, :idle)
+    |> assign(:detected_off_value, nil)
+    |> assign(:detected_on_value, nil)
     |> assign(:wizard_step, :testing)
     |> check_mapping_complete()
     |> assign(:explorer_event, nil)

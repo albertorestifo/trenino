@@ -86,10 +86,13 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
       %{element: element}
     end
 
-    defp browse_to_drive_handle(view, element) do
-      # Let the nav hook load the (stubbed) SimRail connection first.
-      render(view)
-      view |> element("#configure-element-#{element.id}") |> render_click()
+    defp browse_to_drive_handle(view, element, open? \\ true) do
+      if open? do
+        # Let the nav hook load the (stubbed) SimRail connection first.
+        render(view)
+        view |> element("#configure-element-#{element.id}") |> render_click()
+      end
+
       view |> element("button[phx-click='choose_simulator_binding']") |> render_click()
 
       view
@@ -137,6 +140,55 @@ defmodule TreninoWeb.SimRailEndpointBrowseTest do
       view |> element("button", "Select This Path") |> render_click()
 
       assert_test_step(view)
+    end
+
+    defp select_drive_handle(view) do
+      view
+      |> element(
+        "button[phx-click='select'][phx-value-path='Physics_Input_General.drive_handle']"
+      )
+      |> render_click()
+    end
+
+    test "a path picked after backing out of Trigger Sequence binds the simulator", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      render(view)
+      view |> element("#configure-element-#{element.id}") |> render_click()
+      view |> element("button[phx-click='choose_sequence_binding']") |> render_click()
+      view |> element("button[phx-click='back_to_browsing']") |> render_click()
+
+      browse_to_drive_handle(view, element, false)
+      select_drive_handle(view)
+
+      assert_test_step(view)
+    end
+
+    test "a newly picked path starts value detection over", %{
+      conn: conn,
+      train: train,
+      element: element
+    } do
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}")
+      browse_to_drive_handle(view, element)
+      select_drive_handle(view)
+
+      view |> element("button", "Start Detection") |> render_click()
+      refute has_element?(view, "button", "Start Detection")
+
+      view |> element("button[phx-click='back_to_browsing']") |> render_click()
+
+      view
+      |> element("button[phx-click='navigate'][phx-value-node='Physics_Input_General']")
+      |> render_click()
+
+      select_drive_handle(view)
+
+      assert_test_step(view)
+      assert has_element?(view, "button", "Start Detection")
     end
 
     test "going back keeps the wizard browsing when the connection updates", %{
