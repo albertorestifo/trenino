@@ -252,10 +252,9 @@ defmodule Trenino.Train.OutputController do
   defp truthy?(value) when is_number(value), do: value > 0
 
   defp set_output_state(%OutputBinding{output: output}, state) do
-    port = ConfigurationManager.config_id_to_port(output.device.config_id)
+    value = if state, do: :high, else: :low
 
-    if port do
-      value = if state, do: :high, else: :low
+    for port <- ConfigurationManager.config_id_to_ports(output.device.config_id) do
       Hardware.set_output(port, output.pin, value)
     end
   end

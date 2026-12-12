@@ -14,26 +14,39 @@ defmodule Trenino.Serial.Discovery do
   """
 
   alias Circuits.UART
+  alias Trenino.Firmware.BoardDetection
   alias Trenino.Serial.Protocol
 
   require Logger
 
-  # Delay to let the device settle after port opens.
-  # Arduino Mega with stock stk500v2 bootloader can take up to 3 seconds.
-  # DTR toggles on open, resetting the board into the bootloader.
+  # Delay to let the device settle after the port opens. Opening toggles DTR,
+  # which resets boards with a USB-serial chip into their bootloader: the
+  # Mega's stk500v2 bootloader can take up to 3 seconds, Optiboot on the Uno
+  # about one. The ATmega32U4 boards (Leonardo, Micro, Pro Micro) do their
+  # USB in the sketch and never reset on open, so they only get a moment.
+  # Unknown USB ids get the longest wait.
   @default_settle_delay_ms 3_000
+  @settle_delay_by_board %{
+    "sparkfun_promicro16" => 250,
+    "leonardo" => 250,
+    "micro" => 250,
+    "uno" => 1_500
+  }
 
   @max_attempts 5
   @attempt_timeout_ms 1_000
-  # The first attempts ask the firmware to report its board. All firmware
-  # since May 2026 ignores the extra byte; the later attempts send the plain
-  # request in case an older image rejects it.
+  # The first attempts send the flags byte (board, serial, input state). All
+  # firmware since May 2026 ignores the extra byte; the later attempts send
+  # the plain request in case an older image rejects it.
   @board_attempts 3
 
-  @spec discover(pid()) :: {:ok, Protocol.IdentityResponse.t()} | {:error, term()}
-  def discover(uart_pid) do
-    # Wait for device to settle (Windows serial ports toggle DTR/RTS on open)
-    Process.sleep(settle_delay_ms())
+  @doc """
+  Runs discovery on an open port. Options: `:usb_ids`, the port's USB vendor
+  and product id, which picks how long to let the board settle first.
+  """
+  @spec discover(pid(), keyword()) :: {:ok, Protocol.IdentityResponse.t()} | {:error, term()}
+  def discover(uart_pid, opts \\ []) do
+    Process.sleep(settle_delay_ms(Keyword.get(opts, :usb_ids)))
 
     # Flush any garbage data in the receive buffer
     UART.flush(uart_pid, :receive)
@@ -41,16 +54,38 @@ defmodule Trenino.Serial.Discovery do
     send_and_wait_for_response(uart_pid, 0)
   end
 
-  defp settle_delay_ms do
-    Application.get_env(:trenino, :serial_discovery_settle_ms, @default_settle_delay_ms)
+  @doc "How long discovery waits after the port opens, by the port's USB id."
+  @spec settle_delay_ms({non_neg_integer(), non_neg_integer()} | nil) :: non_neg_integer()
+  def settle_delay_ms(usb_ids) do
+    case Application.fetch_env(:trenino, :serial_discovery_settle_ms) do
+      {:ok, ms} -> ms
+      :error -> board_settle_delay_ms(usb_ids)
+    end
+  end
+
+  @doc "The settle delay for the board a USB id names, ignoring any configured override."
+  @spec board_settle_delay_ms({non_neg_integer(), non_neg_integer()} | nil) :: pos_integer()
+  def board_settle_delay_ms(usb_ids) do
+    Map.get(
+      @settle_delay_by_board,
+      BoardDetection.from_usb_ids(usb_ids),
+      @default_settle_delay_ms
+    )
   end
 
   defp send_and_wait_for_response(_uart_pid, @max_attempts), do: {:error, :no_valid_response}
 
   defp send_and_wait_for_response(uart_pid, attempt) do
+    # The request id is random: firmware 3.7.0 seeds the device serial with
+    # it. The flags ask for the board, the serial and the inputs' current
+    # state; firmware ignores the bits it does not know.
+    flags = attempt < @board_attempts
+
     identity_request = %Protocol.IdentityRequest{
-      request_id: :erlang.unique_integer([:positive]),
-      report_board: attempt < @board_attempts
+      request_id: :rand.uniform(0xFFFFFFFF),
+      report_board: flags,
+      report_serial: flags,
+      resend_state: flags
     }
 
     Logger.debug("[Discovery] Attempt #{attempt + 1}: Sending identity request")

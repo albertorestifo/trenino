@@ -196,18 +196,25 @@ defmodule Trenino.Train.DisplayController do
     %{state | bindings: bindings}
   end
 
+  # Every board running the configuration gets the text; the first error (if
+  # any) is returned so the binding is retried.
   defp send_to_display(%DisplayBinding{i2c_module: %I2cModule{} = mod}, text, initialize?) do
-    port = ConfigurationManager.config_id_to_port(mod.device.config_id)
+    case ConfigurationManager.config_id_to_ports(mod.device.config_id) do
+      [] ->
+        {:error, :disconnected}
 
-    if port do
-      chip_mod = chip_module(mod.module_chip)
-      bytes = chip_mod.encode_string(text, mod.params)
+      ports ->
+        bytes = chip_module(mod.module_chip).encode_string(text, mod.params)
 
-      with :ok <- set_brightness(port, mod, initialize?) do
-        Hardware.write_segments(port, mod.i2c_address, bytes)
-      end
-    else
-      {:error, :disconnected}
+        ports
+        |> Enum.map(&write_display(&1, mod, bytes, initialize?))
+        |> Enum.find(:ok, &(&1 != :ok))
+    end
+  end
+
+  defp write_display(port, %I2cModule{} = mod, bytes, initialize?) do
+    with :ok <- set_brightness(port, mod, initialize?) do
+      Hardware.write_segments(port, mod.i2c_address, bytes)
     end
   end
 
@@ -221,10 +228,9 @@ defmodule Trenino.Train.DisplayController do
   defp set_brightness(_port, %I2cModule{}, false), do: :ok
 
   defp blank_display(%DisplayBinding{i2c_module: %I2cModule{} = mod}) do
-    port = ConfigurationManager.config_id_to_port(mod.device.config_id)
+    blank = chip_module(mod.module_chip).encode_string("", mod.params)
 
-    if port do
-      blank = chip_module(mod.module_chip).encode_string("", mod.params)
+    for port <- ConfigurationManager.config_id_to_ports(mod.device.config_id) do
       Hardware.write_segments(port, mod.i2c_address, blank)
     end
   end

@@ -5,14 +5,25 @@ defmodule Trenino.Serial.Framing do
 
   @behaviour Circuits.UART.Framing
 
+  # The longest frame either side sends is a few dozen bytes. A stream with no
+  # 0x00 delimiter (another device, a wrong baud rate) would otherwise grow
+  # the buffer without limit.
+  @default_max_frame_bytes 256
+
+  @doc "Longest partial frame kept before it is dropped."
+  @spec max_frame_bytes() :: pos_integer()
+  def max_frame_bytes, do: @default_max_frame_bytes
+
   defmodule State do
     @moduledoc false
-    defstruct buffer: <<>>, max_length: nil
+    # discarding: an overlong partial frame was dropped, so bytes up to the
+    # next delimiter are its tail and are dropped too.
+    defstruct buffer: <<>>, max_length: nil, discarding: false
   end
 
   @impl true
   def init(args) do
-    max_length = Keyword.get(args, :max_length)
+    max_length = Keyword.get(args, :max_length, @default_max_frame_bytes)
     {:ok, %State{max_length: max_length}}
   end
 
@@ -24,18 +35,31 @@ defmodule Trenino.Serial.Framing do
   end
 
   @impl true
+  def remove_framing(new_data, %State{discarding: true} = state) do
+    case :binary.split(new_data, <<0>>) do
+      [_tail] -> {:ok, [], state}
+      [_tail, rest] -> remove_framing(rest, %State{state | discarding: false})
+    end
+  end
+
   def remove_framing(new_data, %State{buffer: buffer} = state) do
     combined = buffer <> new_data
 
     {frames, new_buffer} = process_buffer(combined, [])
 
-    status = if byte_size(new_buffer) > 0, do: :in_frame, else: :ok
-    {status, frames, %State{state | buffer: new_buffer}}
+    # A partial frame longer than any real one is garbage: drop it and the
+    # rest of it up to the next delimiter.
+    if byte_size(new_buffer) > state.max_length do
+      {:ok, frames, %State{state | buffer: <<>>, discarding: true}}
+    else
+      status = if byte_size(new_buffer) > 0, do: :in_frame, else: :ok
+      {status, frames, %State{state | buffer: new_buffer}}
+    end
   end
 
   @impl true
   def flush(_direction, %State{} = state) do
-    %State{state | buffer: <<>>}
+    %State{state | buffer: <<>>, discarding: false}
   end
 
   @impl true

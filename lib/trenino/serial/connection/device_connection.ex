@@ -16,6 +16,14 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   - `:uploading` - Device disconnected for firmware upload via avrdude
   - `:disconnecting` - Cleanup in progress (async)
   - `:failed` - Cleanup complete, port will be retried after backoff
+
+  A failed port can be parked: it is then not retried until it is unplugged
+  or the user scans or connects it again. `parked` says why:
+
+  - `:user` - the user disconnected it.
+  - `:not_trenino` - it opened but never answered the handshake, several
+    times in a row. Every retry would reset (DTR) and write to whatever
+    device it is, such as a 3D printer.
   """
 
   alias Trenino.Firmware.BoardDetection
@@ -38,8 +46,13 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
           error_reason: String.t() | nil,
           error_type: atom() | nil,
           failed_from: atom() | nil,
-          failures: non_neg_integer()
+          failures: non_neg_integer(),
+          parked: parked() | nil,
+          device_serial: non_neg_integer() | nil,
+          handshake_failures: non_neg_integer()
         }
+
+  @type parked :: :user | :not_trenino
 
   @enforce_keys [:port, :status]
   defstruct [
@@ -57,8 +70,15 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     :error_reason,
     :error_type,
     :failed_from,
-    failures: 0
+    :parked,
+    :device_serial,
+    failures: 0,
+    handshake_failures: 0
   ]
+
+  # Consecutive handshake failures after which a port is parked as not a
+  # Trenino device.
+  @not_trenino_after 3
 
   # Retry backoff depends on why the port failed. Opening a port toggles DTR,
   # which resets most Arduino boards, so how fast we may retry depends on
@@ -79,7 +99,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   @max_no_response_backoff_ms 60_000
 
   @doc "Create a new connection in :connecting state"
-  @spec new(String.t(), pid()) :: t()
+  @spec new(String.t(), pid() | nil) :: t()
   def new(port, pid) do
     %__MODULE__{port: port, status: :connecting, pid: pid, attempt: make_ref()}
   end
@@ -88,11 +108,11 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   Create a new connection in :connecting state for a retry, keeping the
   consecutive failure count of the previous attempt so backoff keeps growing.
   """
-  @spec new(String.t(), pid(), t() | nil) :: t()
+  @spec new(String.t(), pid() | nil, t() | nil) :: t()
   def new(port, pid, nil), do: new(port, pid)
 
-  def new(port, pid, %__MODULE__{failures: failures}) do
-    %__MODULE__{new(port, pid) | failures: failures}
+  def new(port, pid, %__MODULE__{failures: failures, handshake_failures: handshake_failures}) do
+    %__MODULE__{new(port, pid) | failures: failures, handshake_failures: handshake_failures}
   end
 
   @doc """
@@ -117,18 +137,23 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
 
   @doc "Transition to :connected state with discovered device"
   @spec mark_connected(t(), IdentityResponse.t()) :: t()
-  def mark_connected(%__MODULE__{status: :discovering} = conn, %IdentityResponse{
-        config_id: config_id,
-        version: version,
-        board: board
-      }) do
+  def mark_connected(
+        %__MODULE__{status: :discovering} = conn,
+        %IdentityResponse{
+          config_id: config_id,
+          version: version,
+          board: board
+        } = identity
+      ) do
     put_board(
       %__MODULE__{
         conn
         | status: :connected,
           device_config_id: config_id,
           device_version: version,
-          failures: 0
+          device_serial: identity.serial,
+          failures: 0,
+          handshake_failures: 0
       },
       BoardDetection.detect(board, conn.usb_ids)
     )
@@ -161,14 +186,38 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
   end
 
   def mark_failed(%__MODULE__{status: :disconnecting, failures: failures} = conn) do
-    %__MODULE__{
+    failed = %__MODULE__{
       conn
       | status: :failed,
         pid: nil,
         failed_at: System.monotonic_time(:millisecond),
         failures: failures + 1
     }
+
+    # Only handshake failures in a row count: a port that was busy or not
+    # ready to open says nothing about the device behind it.
+    if handshake_failure?(failed) do
+      failed = %__MODULE__{failed | handshake_failures: conn.handshake_failures + 1}
+
+      if failed.handshake_failures >= @not_trenino_after,
+        do: park(failed, :not_trenino),
+        else: failed
+    else
+      %__MODULE__{failed | handshake_failures: 0}
+    end
   end
+
+  @doc """
+  Park a failed port: it is not retried until unplugged, scanned or
+  connected again. See the module doc.
+  """
+  @spec park(t(), parked()) :: t()
+  def park(%__MODULE__{status: :failed} = conn, reason) when reason in [:user, :not_trenino] do
+    %__MODULE__{conn | parked: reason}
+  end
+
+  defp handshake_failure?(%__MODULE__{error_type: type, failed_from: from}),
+    do: type == :no_valid_response or from == :discovering
 
   @doc "Mark as failed with an error reason"
   @spec mark_failed_with_reason(t(), String.t()) :: t()
@@ -208,6 +257,7 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
     do: "No Trenino firmware detected"
 
   defp format_error_reason(:timeout), do: "Connection timed out"
+  defp format_error_reason(:no_heartbeat), do: "Device stopped responding"
   defp format_error_reason(:port_timed_out), do: "Device not responding"
 
   defp format_error_reason(reason) when is_atom(reason) do
@@ -218,6 +268,8 @@ defmodule Trenino.Serial.Connection.DeviceConnection do
 
   @doc "Check if port should be retried (failed long enough ago)"
   @spec should_retry?(t(), integer()) :: boolean()
+  def should_retry?(%__MODULE__{parked: parked}, _backoff_ms) when not is_nil(parked), do: false
+
   def should_retry?(%__MODULE__{status: :failed, failed_at: failed_at}, backoff_ms)
       when is_integer(failed_at) do
     System.monotonic_time(:millisecond) - failed_at >= backoff_ms

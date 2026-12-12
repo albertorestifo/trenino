@@ -23,6 +23,8 @@ defmodule Trenino.Application do
         {Task.Supervisor, name: Trenino.TaskSupervisor},
         {DynamicSupervisor,
          name: Trenino.Simulator.Backend.SimRail.StreamSupervisor, strategy: :one_for_one},
+        {Registry, keys: :unique, name: Trenino.Serial.PortRegistry},
+        {DynamicSupervisor, name: Trenino.Serial.PortSupervisor, strategy: :one_for_one},
         Trenino.Serial.Connection,
         Trenino.Hardware.ConfigurationManager,
         Trenino.Hardware.Calibration.SessionSupervisor,

@@ -8,6 +8,8 @@ defmodule TreninoWeb.NavComponents do
 
   import TreninoWeb.CoreComponents
 
+  alias Trenino.Serial.DeviceIdentity
+
   @doc """
   App version update notification banner.
 
@@ -519,6 +521,7 @@ defmodule TreninoWeb.NavComponents do
           :for={device <- @devices}
           device={device}
           name={Map.get(@device_names, device.device_config_id)}
+          duplicate={DeviceIdentity.duplicate_configuration?(device, @devices)}
         />
       </div>
 
@@ -548,6 +551,10 @@ defmodule TreninoWeb.NavComponents do
   attr :device, :map, required: true
   attr :name, :string, default: nil, doc: "name of the configuration the device runs, if known"
 
+  attr :duplicate, :boolean,
+    default: false,
+    doc: "another connected device reports the same configuration"
+
   # Named after its configuration when known, with the port as secondary detail.
   defp device_list_item(assigns) do
     ~H"""
@@ -572,26 +579,64 @@ defmodule TreninoWeb.NavComponents do
         >
           Install firmware
         </.link>
+        <button
+          :if={@device.status == :failed and Map.get(@device, :parked) == :user}
+          phx-click="nav_connect_device"
+          phx-value-port={@device.port}
+          class="btn btn-ghost btn-xs"
+          aria-label={"Connect to #{@name || @device.port}"}
+        >
+          Connect
+        </button>
       </div>
       <div class="mt-1 flex items-center gap-2 text-xs text-muted min-w-0">
         <.status_indicator
-          kind={elem(device_status(@device.status), 0)}
-          label={elem(device_status(@device.status), 1)}
+          kind={elem(nav_device_status(@device), 0)}
+          label={elem(nav_device_status(@device), 1)}
           class="text-base-content"
         />
         <span :if={@name} aria-hidden="true">·</span>
         <span :if={@name} class="font-mono truncate">{@device.port}</span>
         <span :if={@device.device_version} aria-hidden="true">·</span>
         <span :if={@device.device_version} class="font-mono">v{@device.device_version}</span>
+        <span :if={serial(@device)} aria-hidden="true">·</span>
+        <span :if={serial(@device)} class="font-mono" title="Device serial">#{serial(@device)}</span>
       </div>
-      <p :if={@device.status == :failed and @device.error_reason} class="mt-1 text-xs text-muted">
+      <p
+        :if={
+          @device.status == :failed and @device.error_reason != nil and
+            Map.get(@device, :parked) != :user
+        }
+        class="mt-1 text-xs text-muted"
+      >
         {@device.error_reason}
+      </p>
+      <p
+        :if={Map.get(@device, :parked) == :not_trenino}
+        class="mt-1 text-xs text-muted"
+      >
+        No longer retried, so a device that is not a Trenino controller is left alone. Scan to try again.
+      </p>
+      <p :if={@duplicate} class="mt-1 text-xs text-warning">
+        Another connected controller runs the same configuration. Apply a different configuration to one of them.
       </p>
     </div>
     """
   end
 
   # Helper functions
+
+  defp nav_device_status(%{status: :failed} = device) do
+    case Map.get(device, :parked) do
+      :user -> {:muted, "Disconnected"}
+      :not_trenino -> {:muted, "Not a Trenino device"}
+      nil -> device_status(:failed)
+    end
+  end
+
+  defp nav_device_status(device), do: device_status(device.status)
+
+  defp serial(device), do: DeviceIdentity.format_serial(Map.get(device, :device_serial))
 
   defp flashable_error?(error_type) do
     error_type in [:no_valid_response, :timeout]

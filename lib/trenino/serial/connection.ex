@@ -1,9 +1,14 @@
 defmodule Trenino.Serial.Connection do
   @moduledoc """
-  Manages connections to trenino devices over serial ports.
+  Finds Trenino devices on serial ports and keeps the list of ports the rest
+  of the app sees.
 
-  Implements a state machine for each port's lifecycle, preventing race
-  conditions between discovery, connection, and cleanup operations.
+  Each port that is opened gets its own `Trenino.Serial.PortWorker`, which
+  owns the UART, runs discovery, publishes the device's frames and watches
+  its heartbeat. This server only scans for ports, starts and stops workers,
+  turns their exits into the port's failed state with a retry backoff, and
+  hands ports to firmware uploads. Nothing it does waits on a device, so a
+  slow port never holds up the others.
   """
 
   use GenServer
@@ -12,8 +17,8 @@ defmodule Trenino.Serial.Connection do
   alias Trenino.Firmware.BoardDetection
   alias Trenino.Serial.Connection.DeviceConnection
   alias Trenino.Serial.Connection.State
-  alias Trenino.Serial.Discovery
-  alias Trenino.Serial.Framing
+  alias Trenino.Serial.PortWorker
+  alias Trenino.Serial.Protocol.IdentityResponse
   alias Trenino.Serial.Protocol.Message
 
   require Logger
@@ -25,13 +30,14 @@ defmodule Trenino.Serial.Connection do
   @default_scan_interval_ms 2_000
   # The first scan waits for the app to settle after startup.
   @default_initial_scan_delay_ms 1_000
-  # Timeout for cleanup operations (failsafe if task crashes)
-  @cleanup_timeout_ms 5_000
-  # Timeout for discovery operations (3s settle + 5×1s reads + buffer)
-  @discovery_timeout_ms 10_000
+  # Failsafe on top of discovery's own limit (at most 3 s settle + 5 x 1 s
+  # reads): a worker stuck in a UART call is stopped after this.
+  @discovery_timeout_ms 11_000
   # Default GenServer.call timeout for blocking public API calls (ms).
   # Overridable via Application env for tests.
   @default_call_timeout_ms 5_000
+  # How long stopping a worker waits for its UART process to exit.
+  @uart_close_timeout_ms 2_000
   # Safety net for list_ports/0. The helper's own 5s timeout starts only once
   # its port has opened, and opening it can itself take seconds while
   # antivirus scans the executable, so leave plenty of room for both.
@@ -61,7 +67,7 @@ defmodule Trenino.Serial.Connection do
   ]
 
   @pubsub_topic "device_updates"
-  @serial_messages_topic "serial:messages"
+  @port_supervisor Trenino.Serial.PortSupervisor
 
   def start_link(_opts) do
     GenServer.start_link(__MODULE__, %State{}, name: __MODULE__)
@@ -166,16 +172,25 @@ defmodule Trenino.Serial.Connection do
     Application.get_env(:trenino, :serial_connection_call_timeout_ms, @default_call_timeout_ms)
   end
 
-  @doc "Trigger an immediate device scan"
+  @doc "Trigger an immediate device scan, retrying failed and parked ports at once"
   @spec scan() :: :ok
   def scan do
     GenServer.cast(__MODULE__, :scan)
   end
 
-  @doc "Disconnect a specific device by port"
+  @doc """
+  Disconnect a device and keep it disconnected until it is unplugged, or
+  connected again with `connect/1` or `scan/0`.
+  """
   @spec disconnect(String.t()) :: :ok
   def disconnect(port) do
     GenServer.cast(__MODULE__, {:disconnect, port})
+  end
+
+  @doc "Connect a port that was disconnected or parked, without waiting for its backoff."
+  @spec connect(String.t()) :: :ok
+  def connect(port) do
+    GenServer.cast(__MODULE__, {:user_connect, port})
   end
 
   @doc """
@@ -198,27 +213,36 @@ defmodule Trenino.Serial.Connection do
   @doc "Subscribe to serial messages from a specific port"
   @spec subscribe_messages(String.t()) :: :ok | {:error, term()}
   def subscribe_messages(port) do
-    Phoenix.PubSub.subscribe(Trenino.PubSub, "#{@serial_messages_topic}:#{port}")
+    Phoenix.PubSub.subscribe(Trenino.PubSub, PortWorker.messages_topic(port))
   end
 
   @doc """
   Send a message to a device on the specified port.
 
-  The message must implement the Message behaviour and will be encoded
-  before sending over the serial connection.
+  The message is encoded here and written straight to the port's UART, so a
+  busy connection manager never delays it.
   """
   @spec send_message(String.t(), Message.t()) :: :ok | {:error, term()}
   def send_message(port, message) do
-    GenServer.call(__MODULE__, {:send_message, port, message})
-  catch
-    :exit, reason -> {:error, exit_reason(reason)}
+    case PortWorker.lookup(port) do
+      {:connected, uart} -> encode_and_write(uart, message)
+      {:not_connected, status} -> {:error, {:not_connected, status}}
+      :none -> {:error, :unknown_port}
+    end
+  end
+
+  defp encode_and_write(uart, message) do
+    case message.__struct__.encode(message) do
+      {:ok, encoded} -> safe_write(uart, encoded)
+      {:error, reason} -> {:error, {:encode_failed, reason}}
+    end
   end
 
   @doc """
   Request exclusive access to a port for firmware upload.
 
-  Closes any existing UART connection and marks the port as uploading.
-  Returns a token that must be used to release the port.
+  Stops any worker on the port (closing its UART) and marks the port as
+  uploading. Returns a token that must be used to release the port.
 
   Works for any port - connected, disconnected, or not yet tracked.
   Avrdude will handle the actual device connection.
@@ -268,12 +292,11 @@ defmodule Trenino.Serial.Connection do
 
   @impl true
   def init(%State{} = state) do
-    # UART processes are linked so they die with this server and never keep a
-    # port open as orphans. Circuits.UART exits with :port_timed_out when its
-    # port program stops answering (flaky USB device); trapping exits turns
-    # that into a message instead of taking this server down with it. The
-    # :DOWN monitor handler does the state bookkeeping.
-    Process.flag(:trap_exit, true)
+    # Workers of a previous Connection (it crashed) would keep their ports
+    # registered and open, so new workers could not start on them.
+    for {_, pid, _, _} <- DynamicSupervisor.which_children(@port_supervisor), is_pid(pid) do
+      DynamicSupervisor.terminate_child(@port_supervisor, pid)
+    end
 
     schedule_discovery(
       Application.get_env(
@@ -294,29 +317,6 @@ defmodule Trenino.Serial.Connection do
   @impl true
   def handle_call(:list_devices, _from, %State{ports: ports} = state) do
     {:reply, Map.values(ports), state}
-  end
-
-  @impl true
-  def handle_call({:send_message, port, message}, _from, state) do
-    case State.get(state, port) do
-      %DeviceConnection{status: :connected, pid: pid} ->
-        # Get the module that implements the Message behaviour for encoding
-        module = message.__struct__
-
-        case module.encode(message) do
-          {:ok, encoded} ->
-            {:reply, safe_write(pid, encoded), state}
-
-          {:error, reason} ->
-            {:reply, {:error, {:encode_failed, reason}}, state}
-        end
-
-      %DeviceConnection{status: status} ->
-        {:reply, {:error, {:not_connected, status}}, state}
-
-      nil ->
-        {:reply, {:error, :unknown_port}, state}
-    end
   end
 
   @impl true
@@ -341,9 +341,29 @@ defmodule Trenino.Serial.Connection do
     end
   end
 
+  # The worker has identified its device. It starts passing frames only once
+  # this reply says the port is still its own.
+  @impl true
+  def handle_call(
+        {:worker_connected, port, attempt, %IdentityResponse{} = identity},
+        _from,
+        state
+      ) do
+    case State.get(state, port) do
+      %DeviceConnection{status: :discovering, attempt: ^attempt} = conn ->
+        Logger.info("Discovered device #{inspect(identity)} on port #{port}")
+        updated_state = State.put(state, DeviceConnection.mark_connected(conn, identity))
+        broadcast_update(updated_state)
+        {:reply, :ok, updated_state}
+
+      _ ->
+        {:reply, :stale, state}
+    end
+  end
+
   @impl true
   def handle_cast(:scan, state) do
-    # Clear failed ports so manual scan bypasses backoff
+    # Clear failed and parked ports so a manual scan bypasses backoff
     updated_state = state |> clear_failed_ports() |> discover_new_ports()
     broadcast_scan_complete()
     {:noreply, updated_state}
@@ -355,43 +375,37 @@ defmodule Trenino.Serial.Connection do
   def handle_cast({:connect, port, usb_ids}, state) do
     # Double-check we should still connect (state may have changed)
     if should_connect?(port, state) do
-      do_connect(port, usb_ids, state)
+      {:noreply, start_worker(state, port, usb_ids)}
     else
       {:noreply, state}
     end
   end
 
   @impl true
-  def handle_cast({:check_device, port}, state) do
+  def handle_cast({:user_connect, port}, state) do
     case State.get(state, port) do
-      %DeviceConnection{status: :discovering, pid: pid} = conn ->
-        do_discover(conn, pid, state)
+      # Forgotten, so the scan opens it as a new port: no backoff, unparked.
+      %DeviceConnection{status: :failed} ->
+        {:noreply, state |> State.delete(port) |> discover_new_ports()}
 
       _ ->
-        # Port no longer in discovering state, ignore
         {:noreply, state}
     end
   end
 
   @impl true
-  def handle_cast({:discovery_result, port, attempt, result}, state) do
-    case {State.get(state, port), result} do
-      {%DeviceConnection{status: :discovering, attempt: ^attempt} = conn, {:ok, identity}} ->
-        Logger.info("Discovered device #{inspect(identity)} on port #{port}")
-        updated_state = State.put(state, DeviceConnection.mark_connected(conn, identity))
+  def handle_cast({:worker_discovering, port, attempt}, state) do
+    case State.get(state, port) do
+      %DeviceConnection{status: :connecting, attempt: ^attempt} = conn ->
+        Logger.info("Opened port #{port}")
+        updated_state = State.put(state, DeviceConnection.mark_discovering(conn))
         broadcast_update(updated_state)
-        {:noreply, updated_state}
 
-      {%DeviceConnection{status: :discovering, attempt: ^attempt}, {:error, reason}} ->
-        Logger.warning("Failed to discover device on port #{port}: #{inspect(reason)}")
-        updated_state = State.update(state, port, &DeviceConnection.set_error_reason(&1, reason))
-        broadcast_update(updated_state)
-        GenServer.cast(self(), {:disconnect, port})
+        Process.send_after(self(), {:discovery_timeout, port, attempt}, @discovery_timeout_ms)
+
         {:noreply, updated_state}
 
       _ ->
-        # Port changed state (or started a new attempt) while the discovery
-        # Task was running: timed out, disconnected.
         {:noreply, state}
     end
   end
@@ -399,8 +413,7 @@ defmodule Trenino.Serial.Connection do
   @impl true
   def handle_cast({:disconnect, port}, state) do
     case State.get(state, port) do
-      conn when is_nil(conn) or conn.status in [:disconnecting, :failed] ->
-        # Not tracked or already cleaning up
+      nil ->
         {:noreply, state}
 
       # avrdude owns the port until the upload releases it; dropping it here
@@ -408,10 +421,22 @@ defmodule Trenino.Serial.Connection do
       %DeviceConnection{status: :uploading} ->
         {:noreply, state}
 
-      %DeviceConnection{pid: pid} = conn ->
-        updated_state = State.put(state, DeviceConnection.mark_disconnecting(conn))
+      %DeviceConnection{status: :failed} = conn ->
+        updated_state = State.put(state, DeviceConnection.park(conn, :user))
         broadcast_update(updated_state)
-        start_async_cleanup(port, pid, conn.attempt)
+        {:noreply, updated_state}
+
+      %DeviceConnection{} = conn ->
+        state = stop_worker(state, port)
+
+        failed =
+          conn
+          |> DeviceConnection.mark_disconnecting()
+          |> DeviceConnection.mark_failed()
+          |> DeviceConnection.park(:user)
+
+        updated_state = State.put(state, failed)
+        broadcast_update(updated_state)
         {:noreply, updated_state}
     end
   end
@@ -424,22 +449,6 @@ defmodule Trenino.Serial.Connection do
         {:noreply, release_upload(state, port)}
 
       _ ->
-        {:noreply, state}
-    end
-  end
-
-  @impl true
-  def handle_cast({:cleanup_complete, port, attempt}, state) do
-    case State.get(state, port) do
-      %DeviceConnection{status: :disconnecting, attempt: ^attempt} = conn ->
-        Logger.debug("Cleanup complete for port #{port}")
-        updated_state = State.put(state, DeviceConnection.mark_failed(conn))
-        broadcast_update(updated_state)
-        {:noreply, updated_state}
-
-      _ ->
-        # Already failed (cleanup timeout), granted for upload meanwhile, no
-        # longer tracked, or cleanup of an earlier attempt on this port.
         {:noreply, state}
     end
   end
@@ -478,63 +487,16 @@ defmodule Trenino.Serial.Connection do
   end
 
   @impl true
-  def handle_info({:circuits_uart, port, {:error, reason}}, state) do
-    Logger.warning("Error on port #{port}: #{inspect(reason)}")
-    # Store the error reason before disconnecting
-    updated_state =
-      State.update(state, port, &DeviceConnection.set_error_reason(&1, reason))
-
-    GenServer.cast(self(), {:disconnect, port})
-    {:noreply, updated_state}
-  end
-
-  @impl true
-  def handle_info({:circuits_uart, port, data}, state) do
-    case Message.decode(data) do
-      {:ok, message} ->
-        broadcast_message(port, message)
-
-      {:error, reason} ->
-        Logger.warning("Failed to decode message from port #{port}: #{inspect(reason)}")
-    end
-
-    {:noreply, state}
-  end
-
-  # Exit signals from linked UART processes. The :DOWN handler below updates
-  # the port state, so these only need to be consumed.
-  @impl true
-  def handle_info({:EXIT, _pid, _reason}, state) do
-    {:noreply, state}
-  end
-
-  # The process holding an upload token exited without releasing it.
-  @impl true
   def handle_info({:DOWN, ref, :process, pid, reason}, state) do
-    case upload_owner_port(state, ref) do
-      nil ->
-        case find_port_by_pid(state, pid) do
-          nil -> {:noreply, state}
-          port -> handle_uart_down(state, port, reason)
-        end
-
-      port ->
+    cond do
+      port = upload_owner_port(state, ref) ->
         Logger.warning("Upload owner for port #{port} exited (#{inspect(reason)}), releasing it")
         {:noreply, release_upload(state, port)}
-    end
-  end
 
-  @impl true
-  def handle_info({:cleanup_timeout, port, attempt}, state) do
-    case State.get(state, port) do
-      %DeviceConnection{status: :disconnecting, attempt: ^attempt} = conn ->
-        Logger.warning("Cleanup timeout for port #{port}, forcing to failed state")
-        updated_state = State.put(state, DeviceConnection.mark_failed(conn))
-        broadcast_update(updated_state)
-        {:noreply, updated_state}
+      Map.has_key?(state.workers, pid) ->
+        {:noreply, handle_worker_down(state, pid, reason)}
 
-      _ ->
-        # Already completed or no longer tracked
+      true ->
         {:noreply, state}
     end
   end
@@ -542,14 +504,15 @@ defmodule Trenino.Serial.Connection do
   @impl true
   def handle_info({:discovery_timeout, port, attempt}, state) do
     case State.get(state, port) do
-      %DeviceConnection{status: :discovering, attempt: ^attempt} ->
+      %DeviceConnection{status: :discovering, attempt: ^attempt} = conn ->
         Logger.warning("Discovery timeout for port #{port}")
-        # Store the error reason before disconnecting
+
         updated_state =
-          State.update(state, port, &DeviceConnection.set_error_reason(&1, :no_valid_response))
+          state
+          |> stop_worker(port)
+          |> State.put(fail(conn, :no_valid_response))
 
         broadcast_update(updated_state)
-        GenServer.cast(self(), {:disconnect, port})
         {:noreply, updated_state}
 
       _ ->
@@ -584,30 +547,114 @@ defmodule Trenino.Serial.Connection do
   defp message_shape(message) when is_atom(message), do: inspect(message)
   defp message_shape(_message), do: "non-tuple term"
 
-  defp handle_uart_down(state, port, reason) do
-    case State.get(state, port) do
-      # Cleanup is already stopping this UART; {:cleanup_complete} marks the
-      # port failed and broadcasts.
-      %DeviceConnection{status: :disconnecting} ->
-        {:noreply, state}
+  # Workers
 
-      conn ->
-        if reason != :normal do
-          Logger.warning("UART process for port #{port} died: #{inspect(reason)}")
-        end
+  defp start_worker(%State{} = state, port, usb_ids) do
+    # Keep the failure count of a previous failed attempt so the retry
+    # backoff keeps growing.
+    conn =
+      port
+      |> DeviceConnection.new(nil, State.get(state, port))
+      |> DeviceConnection.put_usb_ids(usb_ids)
 
-        # Mark as failed directly since the process is already dead
-        failed_conn =
-          conn
-          |> DeviceConnection.set_error_reason("Connection lost unexpectedly")
-          |> DeviceConnection.mark_disconnecting()
-          |> DeviceConnection.mark_failed()
+    spec =
+      {PortWorker, port: port, attempt: conn.attempt, usb_ids: usb_ids, connection: self()}
 
-        updated_state = State.put(state, failed_conn)
+    case DynamicSupervisor.start_child(@port_supervisor, spec) do
+      {:ok, pid} ->
+        Process.monitor(pid)
+        conn = %DeviceConnection{conn | pid: pid}
+
+        updated_state = %State{
+          State.put(state, conn)
+          | workers: Map.put(state.workers, pid, port)
+        }
+
+        # Show "Connecting" right away: opening the port can take a moment and a
+        # retried port would otherwise keep showing "Failed" until the handshake ends.
         broadcast_update(updated_state)
-        {:noreply, updated_state}
+        updated_state
+
+      {:error, reason} ->
+        Logger.error("Failed to start a worker for port #{port}: #{inspect(reason)}")
+        updated_state = State.put(state, fail(conn, reason))
+        broadcast_update(updated_state)
+        updated_state
     end
   end
+
+  # Stops a port's worker and waits for it and for its UART (linked, so it
+  # dies with the worker), so the port is closed when this returns and
+  # avrdude can open it. Its :DOWN is flushed, the caller sets the port's new
+  # state.
+  defp stop_worker(%State{} = state, port) do
+    case Enum.find(state.workers, fn {_pid, worker_port} -> worker_port == port end) do
+      {pid, _port} ->
+        uart_ref = with uart when is_pid(uart) <- PortWorker.uart(port), do: Process.monitor(uart)
+        _ = DynamicSupervisor.terminate_child(@port_supervisor, pid)
+        flush_down(pid)
+        await_uart_down(uart_ref)
+        %State{state | workers: Map.delete(state.workers, pid)}
+
+      nil ->
+        state
+    end
+  end
+
+  defp await_uart_down(ref) when is_reference(ref) do
+    receive do
+      {:DOWN, ^ref, :process, _pid, _reason} -> :ok
+    after
+      @uart_close_timeout_ms ->
+        Process.demonitor(ref, [:flush])
+        Logger.warning("A serial port's UART did not stop in time")
+    end
+  end
+
+  defp await_uart_down(_ref), do: :ok
+
+  defp flush_down(pid) do
+    receive do
+      {:DOWN, _ref, :process, ^pid, _reason} -> :ok
+    after
+      0 -> :ok
+    end
+  end
+
+  defp handle_worker_down(%State{} = state, pid, reason) do
+    {port, workers} = Map.pop(state.workers, pid)
+    state = %State{state | workers: workers}
+
+    case State.get(state, port) do
+      %DeviceConnection{pid: ^pid, status: status} = conn
+      when status in [:connecting, :discovering, :connected] ->
+        updated_state = State.put(state, fail(conn, worker_failure(reason, status)))
+        broadcast_update(updated_state)
+        updated_state
+
+      _ ->
+        # Stopped on purpose (upload, disconnect, timeout) or superseded.
+        state
+    end
+  end
+
+  defp worker_failure({:shutdown, {:failed, _status, reason}}, _status_now), do: reason
+
+  defp worker_failure(reason, :connected) do
+    if reason != :normal, do: Logger.warning("Serial port worker died: #{inspect(reason)}")
+    "Connection lost unexpectedly"
+  end
+
+  defp worker_failure(reason, _status), do: exit_reason(reason)
+
+  defp fail(%DeviceConnection{} = conn, reason) do
+    conn
+    |> DeviceConnection.set_error_reason(reason)
+    |> DeviceConnection.mark_disconnecting()
+    |> DeviceConnection.mark_failed()
+  end
+
+  # Uploads
 
   defp upload_in_progress?(%State{ports: ports}) do
     ports |> Map.values() |> Enum.any?(&(&1.status == :uploading))
@@ -624,21 +671,16 @@ defmodule Trenino.Serial.Connection do
     match?(%DeviceConnection{status: :uploading}, State.get(state, port))
   end
 
-  # Closes any UART on the port, marks it :uploading and monitors the owner,
+  # Stops any worker on the port, marks it :uploading and monitors the owner,
   # so the port is released if the owner exits without releasing it.
   defp grant_upload_access(state, port, owner, request_ref) do
+    state = stop_worker(state, port)
+
     conn =
       case State.get(state, port) do
-        %DeviceConnection{pid: pid} = conn when is_pid(pid) ->
-          safe_close_uart(pid)
-          conn
-
-        %DeviceConnection{} = conn ->
-          conn
-
+        %DeviceConnection{} = conn -> conn
         # Port not tracked - create a temporary entry for upload
-        nil ->
-          %DeviceConnection{port: port, status: :available}
+        nil -> %DeviceConnection{port: port, status: :available}
       end
 
     {updated_conn, token} = DeviceConnection.mark_uploading(conn)
@@ -675,8 +717,8 @@ defmodule Trenino.Serial.Connection do
   defp exit_reason({reason, {GenServer, :call, _args}}), do: reason
   defp exit_reason(reason), do: reason
 
-  defp safe_write(pid, encoded) do
-    UART.write(pid, encoded)
+  defp safe_write(uart, encoded) do
+    UART.write(uart, encoded)
   catch
     :exit, reason ->
       Logger.warning("Write to UART process failed: #{inspect(exit_reason(reason))}")
@@ -700,14 +742,6 @@ defmodule Trenino.Serial.Connection do
 
   defp broadcast_scan_complete do
     Phoenix.PubSub.broadcast(Trenino.PubSub, @pubsub_topic, :scan_complete)
-  end
-
-  defp broadcast_message(port, message) do
-    Phoenix.PubSub.broadcast(
-      Trenino.PubSub,
-      "#{@serial_messages_topic}:#{port}",
-      {:serial_message, port, message}
-    )
   end
 
   defp discover_new_ports(%State{} = state) do
@@ -740,9 +774,9 @@ defmodule Trenino.Serial.Connection do
 
   # A failed port that is no longer enumerated was unplugged. Forget it so it
   # stops showing as failed, and so a board plugged in again under the same
-  # name starts with no failures instead of inheriting the old backoff. Only
-  # :failed entries are dropped; ports that are uploading, connecting or
-  # connected are managed by their own flows.
+  # name starts with no failures (and unparked) instead of inheriting the old
+  # backoff. Only :failed entries are dropped; ports that are uploading,
+  # connecting or connected are managed by their own flows.
   defp prune_vanished_failed_ports(%State{ports: tracked} = state, enumerated) do
     vanished =
       for {port, %DeviceConnection{status: :failed}} <- tracked, port not in enumerated, do: port
@@ -781,16 +815,9 @@ defmodule Trenino.Serial.Connection do
       case State.get(state, port) do
         # Not tracked, should connect
         nil -> true
-        # Failed and backoff expired, should retry
+        # Failed, not parked, and backoff expired: should retry
         conn -> DeviceConnection.should_retry?(conn)
       end
-  end
-
-  defp find_port_by_pid(%State{ports: ports}, pid) do
-    case Enum.find(ports, fn {_port, conn} -> conn.pid == pid end) do
-      {port, _conn} -> port
-      nil -> nil
-    end
   end
 
   defp clear_failed_ports(%State{ports: ports} = state) do
@@ -800,159 +827,5 @@ defmodule Trenino.Serial.Connection do
       |> Enum.map(fn {port, _conn} -> port end)
 
     Enum.reduce(failed_ports, state, &State.delete(&2, &1))
-  end
-
-  defp do_connect(port, usb_ids, state) do
-    case UART.start_link() do
-      {:ok, pid} ->
-        Process.monitor(pid)
-        do_open_port(port, pid, usb_ids, state)
-
-      {:error, reason} ->
-        Logger.error("Failed to start UART process for port #{port}: #{inspect(reason)}")
-        {:noreply, state}
-    end
-  end
-
-  defp do_open_port(port, pid, usb_ids, state) do
-    # Track immediately in :connecting state, keeping the failure count of a
-    # previous failed attempt so the retry backoff keeps growing
-    conn =
-      port
-      |> DeviceConnection.new(pid, State.get(state, port))
-      |> DeviceConnection.put_usb_ids(usb_ids)
-
-    state_with_conn = State.put(state, conn)
-    # Show "Connecting" right away: opening the port can take a moment and a
-    # retried port would otherwise keep showing "Failed" until the handshake ends.
-    broadcast_update(state_with_conn)
-
-    # UART.open is a GenServer.call to the UART process. If the UART process's
-    # internal port communication times out, it calls exit(:port_timed_out),
-    # which propagates through GenServer.call as an exit signal. We catch it
-    # here to prevent crashing the Connection GenServer.
-    result =
-      try do
-        UART.open(pid, port,
-          active: false,
-          speed: 115_200,
-          framing: Framing,
-          rx_framing_timeout: 1_000
-        )
-      catch
-        :exit, reason -> {:error, exit_reason(reason)}
-      end
-
-    case result do
-      :ok ->
-        Logger.info("Connected to device on port #{port}")
-        updated_state = State.update(state_with_conn, port, &DeviceConnection.mark_discovering/1)
-        broadcast_update(updated_state)
-        # Schedule discovery timeout failsafe, tagged with this attempt so it
-        # cannot kill a later attempt on the same port
-        Process.send_after(
-          self(),
-          {:discovery_timeout, port, conn.attempt},
-          @discovery_timeout_ms
-        )
-
-        GenServer.cast(self(), {:check_device, port})
-        {:noreply, updated_state}
-
-      {:error, reason} ->
-        Logger.warning("Failed to open port #{port}: #{inspect(reason)}")
-        # Mark as disconnecting with error reason and cleanup
-        updated_state =
-          State.update(state_with_conn, port, fn conn ->
-            conn
-            |> DeviceConnection.set_error_reason(reason)
-            |> DeviceConnection.mark_disconnecting()
-          end)
-
-        broadcast_update(updated_state)
-        start_async_cleanup(port, pid, conn.attempt)
-        {:noreply, updated_state}
-    end
-  end
-
-  defp do_discover(%DeviceConnection{port: port, attempt: attempt}, pid, state) do
-    # Discovery is performed in a Task so the GenServer stays responsive
-    # to other messages (send_message calls, UART data from connected devices)
-    # while waiting for the 3-second DTR settle delay and identity handshake.
-    Task.start(fn ->
-      result =
-        try do
-          with {:ok, identity} <- Discovery.discover(pid),
-               :ok <- UART.configure(pid, active: true) do
-            {:ok, identity}
-          end
-        catch
-          :exit, reason -> {:error, exit_reason(reason)}
-        end
-
-      GenServer.cast(__MODULE__, {:discovery_result, port, attempt, result})
-    end)
-
-    {:noreply, state}
-  end
-
-  defp start_async_cleanup(port, pid, attempt) do
-    # Schedule a failsafe timeout in case the task crashes
-    Process.send_after(self(), {:cleanup_timeout, port, attempt}, @cleanup_timeout_ms)
-
-    Task.start(fn ->
-      try do
-        safe_stop_uart(pid)
-      catch
-        kind, reason ->
-          Logger.debug("Cleanup error for #{port}: #{kind} #{inspect(reason)}")
-      end
-
-      # Always notify completion, even if cleanup had errors
-      GenServer.cast(__MODULE__, {:cleanup_complete, port, attempt})
-    end)
-  end
-
-  # Safely closes a UART connection for firmware upload.
-  # Only closes the port, doesn't stop the GenServer process.
-  defp safe_close_uart(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      try do
-        UART.close(pid)
-        GenServer.stop(pid, :normal, 100)
-      catch
-        :exit, _ -> :ok
-      end
-    end
-
-    :ok
-  end
-
-  # Safely stops a UART process, handling unresponsive or dead processes.
-  # The process is stopped even after a clean close, so a failed port does not
-  # leave its UART process and port program running until the next retry.
-  defp safe_stop_uart(pid) when is_pid(pid) do
-    if Process.alive?(pid) do
-      try do
-        UART.close(pid)
-      catch
-        :exit, _ -> :ok
-      end
-
-      force_stop(pid)
-    else
-      :ok
-    end
-  end
-
-  defp force_stop(pid) do
-    try do
-      GenServer.stop(pid, :normal, 100)
-    catch
-      :exit, _ ->
-        if Process.alive?(pid), do: Process.exit(pid, :kill)
-    end
-
-    :ok
   end
 end

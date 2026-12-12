@@ -48,6 +48,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
     |> stub(:start_link, fn -> {:ok, fake_uart} end)
     |> stub(:open, fn _pid, _port, _opts -> :ok end)
     |> stub(:configure, fn _pid, _opts -> :ok end)
+    |> stub(:read, fn _pid, _timeout -> {:ok, <<>>} end)
     |> stub(:close, fn _pid -> :ok end)
 
     :ok = Connection.subscribe()
@@ -71,7 +72,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   end
 
   test "connects a port plugged in after startup on the next short scan", %{ports: ports} do
-    stub(Discovery, :discover, fn _pid ->
+    stub(Discovery, :discover, fn _pid, _opts ->
       {:ok, %IdentityResponse{request_id: 1, version: "3.2.1", config_id: 7}}
     end)
 
@@ -89,7 +90,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   end
 
   test "keeps counting consecutive failures across retries", %{ports: ports} do
-    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
     plug_in(ports, @port)
 
     first = await_status(@port, :failed)
@@ -133,20 +134,110 @@ defmodule Trenino.Serial.Connection.ScanTest do
   end
 
   test "broadcasts every lifecycle transition of a failing attempt", %{ports: ports} do
-    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
     plug_in(ports, @port)
 
     statuses = collect_statuses(@port, :failed)
 
-    assert Enum.dedup(statuses) == [:connecting, :discovering, :disconnecting, :failed]
+    assert Enum.dedup(statuses) == [:connecting, :discovering, :failed]
   end
 
-  test "broadcasts the error of a failed discovery before cleanup ends", %{ports: ports} do
-    stub(Discovery, :discover, fn _pid -> {:error, :eio} end)
+  test "broadcasts the error of a failed discovery", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :eio} end)
     plug_in(ports, @port)
 
-    conn = await_status(@port, :disconnecting)
+    conn = await_status(@port, :failed)
     assert conn.error_reason == "I/O error"
+    assert conn.failed_from == :discovering
+  end
+
+  test "parks a port that keeps failing the handshake instead of resetting it forever", %{
+    ports: ports
+  } do
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
+    plug_in(ports, @port)
+
+    for n <- 1..3 do
+      failed = await_status(@port, :failed)
+      assert failed.failures == n
+
+      if n < 3 do
+        assert failed.parked == nil
+        expire_backoff(failed)
+      else
+        assert failed.parked == :not_trenino
+      end
+    end
+
+    # Never retried while parked, however long ago it failed.
+    :sys.replace_state(Connection, fn state ->
+      update_in(state.ports[@port].failed_at, &(&1 - 3_600_000))
+    end)
+
+    send(Connection, :discover)
+    refute_receive {:devices_updated, [%DeviceConnection{status: :connecting}]}, 300
+
+    # A manual scan tries it again.
+    Connection.scan()
+    assert %DeviceConnection{failures: 0, parked: nil} = await_status(@port, :connecting)
+  end
+
+  test "a user disconnect keeps the port disconnected until connect/1", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid, _opts ->
+      {:ok, %IdentityResponse{request_id: 1, version: "3.7.0", config_id: 7}}
+    end)
+
+    plug_in(ports, @port)
+    connected = await_status(@port, :connected)
+    worker = connected.pid
+
+    Connection.disconnect(@port)
+    parked = await_status(@port, :failed)
+    assert parked.parked == :user
+    refute Process.alive?(worker)
+
+    :sys.replace_state(Connection, fn state ->
+      update_in(state.ports[@port].failed_at, &(&1 - 3_600_000))
+    end)
+
+    send(Connection, :discover)
+    refute_receive {:devices_updated, [%DeviceConnection{status: :connecting}]}, 300
+
+    Connection.connect(@port)
+    assert %DeviceConnection{parked: nil} = await_status(@port, :connected)
+  end
+
+  test "a worker that dies while connected fails the port with a short backoff", %{
+    ports: ports
+  } do
+    stub(Discovery, :discover, fn _pid, _opts ->
+      {:ok, %IdentityResponse{request_id: 1, version: "3.7.0", config_id: 7}}
+    end)
+
+    plug_in(ports, @port)
+    connected = await_status(@port, :connected)
+
+    Process.exit(connected.pid, :kill)
+
+    failed = await_status(@port, :failed)
+    assert failed.error_reason == "Connection lost unexpectedly"
+    assert failed.failed_from == :connected
+    assert DeviceConnection.retry_backoff_ms(failed) == 1_000
+  end
+
+  test "the serial the device reports is kept on the port", %{ports: ports} do
+    stub(Discovery, :discover, fn _pid, _opts ->
+      {:ok, %IdentityResponse{request_id: 1, version: "3.7.0", config_id: 7, serial: 0xBEEF}}
+    end)
+
+    plug_in(ports, @port)
+    assert %DeviceConnection{device_serial: 0xBEEF} = await_status(@port, :connected)
+  end
+
+  defp expire_backoff(conn) do
+    :sys.replace_state(Connection, fn state ->
+      update_in(state.ports[@port].failed_at, &(&1 - DeviceConnection.retry_backoff_ms(conn)))
+    end)
   end
 
   test "a stale discovery timeout from an earlier attempt does not kill a new attempt", %{
@@ -154,7 +245,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   } do
     test_pid = self()
 
-    stub(Discovery, :discover, fn _pid ->
+    stub(Discovery, :discover, fn _pid, _opts ->
       send(test_pid, {:discovering, self()})
 
       receive do
@@ -166,11 +257,15 @@ defmodule Trenino.Serial.Connection.ScanTest do
     assert_receive {:discovering, discover_pid}, 3_000
     await_status(@port, :discovering)
 
-    # The timer of an earlier attempt on the same port fires now.
+    # The timer and reports of an earlier attempt on the same port arrive now.
     send(Connection, {:discovery_timeout, @port, make_ref()})
-    send(Connection, {:cleanup_timeout, @port, make_ref()})
-    GenServer.cast(Connection, {:cleanup_complete, @port, make_ref()})
-    GenServer.cast(Connection, {:discovery_result, @port, make_ref(), {:error, :eio}})
+    GenServer.cast(Connection, {:worker_discovering, @port, make_ref()})
+
+    assert :stale =
+             GenServer.call(
+               Connection,
+               {:worker_connected, @port, make_ref(), %IdentityResponse{version: "1.0.0"}}
+             )
 
     assert %DeviceConnection{status: :discovering, error_reason: nil} =
              Enum.find(Connection.list_devices(), &(&1.port == @port))
@@ -182,7 +277,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   test "an attempt's own discovery timeout fails it with no_valid_response", %{ports: ports} do
     test_pid = self()
 
-    stub(Discovery, :discover, fn _pid ->
+    stub(Discovery, :discover, fn _pid, _opts ->
       send(test_pid, {:discovering, self()})
       Process.sleep(:infinity)
     end)
@@ -200,7 +295,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   test "a failed port that vanished is dropped and a replugged board starts fresh", %{
     ports: ports
   } do
-    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
     plug_in(ports, @port)
 
     assert %DeviceConnection{failures: 1} = await_status(@port, :failed)
@@ -216,7 +311,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
   end
 
   test "a failed port that is still enumerated is kept", %{ports: ports} do
-    stub(Discovery, :discover, fn _pid -> {:error, :no_valid_response} end)
+    stub(Discovery, :discover, fn _pid, _opts -> {:error, :no_valid_response} end)
     plug_in(ports, @port)
     await_status(@port, :failed)
 
@@ -235,7 +330,7 @@ defmodule Trenino.Serial.Connection.ScanTest do
         :ok
       end)
 
-      stub(Discovery, :discover, fn _pid ->
+      stub(Discovery, :discover, fn _pid, _opts ->
         {:ok, %IdentityResponse{request_id: 1, version: "3.2.1", config_id: 7}}
       end)
 
