@@ -284,6 +284,12 @@ defmodule Trenino.Train.LeverController do
 
   # Input value updates
   @impl true
+  # A value the port reported before this controller subscribed (a lever's
+  # position at connect). Applying a position again is harmless.
+  def handle_info({:replay_input, port, pin, raw_value}, %State{} = state) do
+    {:noreply, apply_input_update(state, port, pin, raw_value)}
+  end
+
   def handle_info({:input_value_updated, port, pin, raw_value}, %State{} = state) do
     {:noreply, apply_input_update(state, port, pin, raw_value)}
   end
@@ -311,6 +317,25 @@ defmodule Trenino.Train.LeverController do
 
   # Private Functions
 
+  # Values that arrived before the subscription (the state a device resends
+  # on connect) are only in the cache, so replay them after this message,
+  # once the bindings are loaded.
+  defp subscribe_and_replay(port) do
+    ConfigurationManager.subscribe_input_values(port)
+
+    for {pin, value} <- cached_input_values(port) do
+      send(self(), {:replay_input, port, pin, value})
+    end
+  end
+
+  defp cached_input_values(port) do
+    ConfigurationManager.get_input_values(port)
+  catch
+    :exit, reason ->
+      Logger.warning("[LeverController] No cached readings for #{port}: #{inspect(reason)}")
+      %{}
+  end
+
   defp rebuild_input_lookup(%State{subscribed_ports: old_ports} = state) do
     devices = SerialConnection.list_devices()
 
@@ -325,7 +350,7 @@ defmodule Trenino.Train.LeverController do
     # back must not be subscribed a second time.
     new_ports
     |> MapSet.difference(old_ports)
-    |> Enum.each(&ConfigurationManager.subscribe_input_values/1)
+    |> Enum.each(&subscribe_and_replay/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
   end

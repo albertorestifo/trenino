@@ -386,7 +386,11 @@ defmodule Trenino.Serial.Connection do
     case State.get(state, port) do
       # Forgotten, so the scan opens it as a new port: no backoff, unparked.
       %DeviceConnection{status: :failed} ->
-        {:noreply, state |> State.delete(port) |> discover_new_ports()}
+        new_state = state |> State.delete(port) |> discover_new_ports()
+        # A new worker broadcasts on its own, but none starts during an upload
+        # or for a port that is gone, and the list must not keep the old entry.
+        broadcast_update(new_state)
+        {:noreply, new_state}
 
       _ ->
         {:noreply, state}
@@ -590,7 +594,14 @@ defmodule Trenino.Serial.Connection do
   defp stop_worker(%State{} = state, port) do
     case Enum.find(state.workers, fn {_pid, worker_port} -> worker_port == port end) do
       {pid, _port} ->
-        uart_ref = with uart when is_pid(uart) <- PortWorker.uart(port), do: Process.monitor(uart)
+        uart = PortWorker.uart(port)
+        uart_ref = if is_pid(uart), do: Process.monitor(uart)
+        # Close first: the port helper closes the device before it replies,
+        # while a killed UART leaves it open until the helper notices, and an
+        # uploader opening the port right after (Windows) would be refused.
+        # Only a connected UART is idle; one mid-discovery may be stuck in a
+        # call, and the kill below closes it as before.
+        if match?({:connected, _}, PortWorker.lookup(port)), do: close_uart(uart)
         _ = DynamicSupervisor.terminate_child(@port_supervisor, pid)
         flush_down(pid)
         await_uart_down(uart_ref)
@@ -600,6 +611,14 @@ defmodule Trenino.Serial.Connection do
         state
     end
   end
+
+  defp close_uart(uart) when is_pid(uart) do
+    UART.close(uart)
+  catch
+    :exit, _reason -> :ok
+  end
+
+  defp close_uart(_uart), do: :ok
 
   defp await_uart_down(ref) when is_reference(ref) do
     receive do

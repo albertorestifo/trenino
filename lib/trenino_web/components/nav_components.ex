@@ -580,7 +580,7 @@ defmodule TreninoWeb.NavComponents do
           Install firmware
         </.link>
         <button
-          :if={@device.status == :failed and Map.get(@device, :parked) == :user}
+          :if={@device.status == :failed and Map.get(@device, :parked) in [:user, :not_trenino]}
           phx-click="nav_connect_device"
           phx-value-port={@device.port}
           class="btn btn-ghost btn-xs"
@@ -615,7 +615,7 @@ defmodule TreninoWeb.NavComponents do
         :if={Map.get(@device, :parked) == :not_trenino}
         class="mt-1 text-xs text-muted"
       >
-        No longer retried, so a device that is not a Trenino controller is left alone. Scan to try again.
+        No longer retried, so a device that is not a Trenino controller is left alone. Press Connect to try again.
       </p>
       <p :if={@duplicate} class="mt-1 text-xs text-warning">
         Another connected controller runs the same configuration. Apply a different configuration to one of them.

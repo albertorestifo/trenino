@@ -221,6 +221,25 @@ defmodule Trenino.Serial.Connection.UploadAccessTest do
       assert flush_device_updates() == 1
     end
 
+    test "upload access closes a connected port before it is granted" do
+      stub(Circuits.UART, :enumerate, fn -> %{} end)
+      test_pid = self()
+
+      stub_uart(fn uart ->
+        send(test_pid, {:closed, uart})
+        GenServer.call(uart, :close)
+      end)
+
+      start_connection()
+      port = "COM4"
+      uart = connect(port)
+
+      assert {:ok, token} = Connection.request_upload_access(port)
+      assert_received {:closed, ^uart}
+      refute Process.alive?(uart)
+      assert :ok = Connection.release_upload_access(port, token)
+    end
+
     test "upload access right after a disconnect keeps the port reserved" do
       stub(Circuits.UART, :enumerate, fn -> %{} end)
       stub_uart(fn uart -> GenServer.call(uart, :close) end)

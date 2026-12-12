@@ -256,8 +256,8 @@ defmodule TreninoWeb.ConfigurationListLiveTest do
 
       html = open_dropdown(view)
       assert html =~ "Not a Trenino device"
-      assert html =~ "Scan to try again"
-      refute has_element?(view, "button[phx-click='nav_connect_device']")
+      assert html =~ "Press Connect to try again"
+      assert has_element?(view, "button[phx-click='nav_connect_device'][phx-value-port='COM5']")
     end
 
     test "two connected devices with one configuration are both flagged, with their serials",

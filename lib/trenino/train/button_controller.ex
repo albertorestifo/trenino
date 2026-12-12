@@ -198,6 +198,23 @@ defmodule Trenino.Train.ButtonController do
 
   # Input value updates
   @impl true
+  # A switch the port reported held before this controller subscribed. Only
+  # simple bindings are replayed: their press only sets a value, while a
+  # momentary, sequence or keystroke press would act as if pressed just now.
+  def handle_info({:replay_input, port, pin, 1 = raw_value}, %State{} = state) do
+    with {:ok, input_id} <- Map.fetch(state.input_lookup, {port, pin}),
+         {:ok, %{mode: :simple}} <- Map.fetch(state.binding_lookup, input_id),
+         {:ok, new_state} <- handle_input_update(state, port, pin, raw_value) do
+      {:noreply, new_state}
+    else
+      _ -> {:noreply, state}
+    end
+  end
+
+  def handle_info({:replay_input, _port, _pin, _raw_value}, %State{} = state) do
+    {:noreply, state}
+  end
+
   def handle_info({:input_value_updated, port, pin, raw_value}, %State{} = state) do
     case handle_input_update(state, port, pin, raw_value) do
       {:ok, new_state} -> {:noreply, new_state}
@@ -238,6 +255,25 @@ defmodule Trenino.Train.ButtonController do
 
   # Private Functions
 
+  # Values that arrived before the subscription (the state a device resends
+  # on connect) are only in the cache, so replay them after this message,
+  # once the bindings are loaded.
+  defp subscribe_and_replay(port) do
+    ConfigurationManager.subscribe_input_values(port)
+
+    for {pin, value} <- cached_input_values(port) do
+      send(self(), {:replay_input, port, pin, value})
+    end
+  end
+
+  defp cached_input_values(port) do
+    ConfigurationManager.get_input_values(port)
+  catch
+    :exit, reason ->
+      Logger.warning("[ButtonController] No cached readings for #{port}: #{inspect(reason)}")
+      %{}
+  end
+
   defp rebuild_input_lookup(%State{subscribed_ports: old_ports} = state) do
     devices = SerialConnection.list_devices()
 
@@ -252,7 +288,7 @@ defmodule Trenino.Train.ButtonController do
     # back must not be subscribed a second time.
     new_ports
     |> MapSet.difference(old_ports)
-    |> Enum.each(&ConfigurationManager.subscribe_input_values/1)
+    |> Enum.each(&subscribe_and_replay/1)
 
     %{state | input_lookup: input_lookup, subscribed_ports: MapSet.union(old_ports, new_ports)}
   end
