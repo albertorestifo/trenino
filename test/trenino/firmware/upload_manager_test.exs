@@ -116,6 +116,44 @@ defmodule Trenino.Firmware.UploadManagerTest do
     end
   end
 
+  describe "start_upload_from_path/3" do
+    test "flashes the given file and records history without a firmware file" do
+      test_pid = self()
+      port = "/dev/tty.upload-from-path"
+      path = Path.join(System.tmp_dir!(), "master-test-#{System.unique_integer([:positive])}.hex")
+      File.write!(path, ":00000001FF\n")
+      on_exit(fn -> File.rm(path) end)
+
+      stub(AvrdudeRunner, :run, fn _exe, args, _cb ->
+        send(test_pid, {:avrdude_args, args})
+        {:ok, AvrdudeFixtures.successful_upload()}
+      end)
+
+      UploadManager.subscribe_uploads()
+      assert {:ok, upload_id} = UploadManager.start_upload_from_path(port, "uno", path)
+      assert_receive {:upload_completed, ^upload_id, _duration_ms}, 2_000
+
+      assert_received {:avrdude_args, args}
+      assert Enum.any?(args, &String.contains?(&1, path))
+
+      assert {:ok, history} = Firmware.get_upload_history(upload_id)
+      assert history.status == :completed
+      assert history.firmware_file_id == nil
+      assert history.board_type == "uno"
+    end
+
+    test "refuses a file that does not exist" do
+      assert {:error, :firmware_not_downloaded} =
+               UploadManager.start_upload_from_path(
+                 "/dev/tty.upload-from-missing-path",
+                 "uno",
+                 "/nonexistent/master.hex"
+               )
+
+      assert UploadManager.current_uploads() == []
+    end
+  end
+
   describe "start_upload/3 when the serial port stops answering" do
     test "returns the error and keeps the manager running", %{firmware_file: firmware_file} do
       manager_pid = Process.whereis(UploadManager)
