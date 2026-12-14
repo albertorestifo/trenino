@@ -56,6 +56,8 @@ Manages firmware releases, device definitions, and firmware uploads.
 - **UploadManager** - Runs uploads, several at once for boards that can update in parallel
 - **BoardDetection** - Works out a connected controller's board from the board id its
   firmware reports (3.6.0) or its USB vendor and product id
+- **MasterBuild** - Firmware built from the latest trenino_firmware master, flashed from the
+  Firmware page in dev mode only (`Trenino.DevMode`, on when compiled with `MIX_ENV=dev`)
 - **DeviceUpdate** - Whether a connected controller is outdated for a release and which
   firmware file fits its board (Your Devices, Update all)
 
@@ -112,7 +114,10 @@ Model Context Protocol server for AI-powered configuration.
 Low-level USB/UART communication with hardware devices.
 
 - **Connection** - GenServer managing device connections
+- **PortWorker** - One process per port (under `Trenino.Serial.PortSupervisor`) that opens
+  it, runs discovery and receives frames, so a slow port does not block the others
 - **Discovery** - Auto-discovers connected devices
+- **DeviceIdentity** - Tells connected devices apart (device serial, shared configurations)
 - **Protocol** - Binary message encoding/decoding
 
 ## Data Flow
@@ -249,7 +254,8 @@ Binary protocol with message types:
 
 With firmware 3.5.0 the Configure payload of an analog input carries its filter
 `hysteresis` and `smoothing`; older firmware gets the legacy payload. The IdentityRequest
-can ask the firmware to append its board id to the IdentityResponse (firmware 3.6.0).
+can ask the firmware to append its board id to the IdentityResponse (firmware 3.6.0), and
+its device serial and every input's current state (firmware 3.7.0).
 
 ### Simulator API (Trenino ↔ Train Sim World)
 

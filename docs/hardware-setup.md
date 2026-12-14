@@ -100,7 +100,27 @@ If a port fails to connect, how soon trenino tries it again depends on why it fa
   most Arduino boards, so this keeps trenino from repeatedly resetting a board that does
   not run Trenino firmware.
 
+A port that opens but fails the handshake three times in a row is no longer retried and
+shows as "Not a Trenino device" in the devices menu, so a device such as a 3D printer is
+not reset again and again. Click **Connect** next to it to try again.
+
 A failed port that is unplugged is forgotten, so plugging it in again starts fresh.
+
+Each port connects on its own, so a slow or unresponsive port does not hold up the others.
+Pro Micro, Leonardo and Micro boards connect in about a quarter of a second, an Uno after
+1.5 seconds, and other boards after 3 seconds while they restart. A connected
+controller that stops sending anything (firmware sends a heartbeat after 2 quiet seconds) is
+treated as lost after about 6 seconds and reconnected.
+
+With firmware 3.7.0 or later, a controller reports the state of its switches and levers
+when it connects, so a switch that was already on is known before you move it. It also
+reports a serial number, shown after its firmware version in the devices menu. The menu
+warns when two connected controllers run the same configuration.
+
+### Disconnecting
+
+Click **Disconnect** in the devices menu to release a controller. It stays disconnected
+until you click **Connect**.
 
 ### Manual Scan
 
@@ -111,7 +131,8 @@ Click **Scan** in the devices menu to immediately discover connected devices.
 | Status | Meaning |
 |--------|---------|
 | Connected | Device online and communicating |
-| Disconnected | Device not responding |
+| Disconnected | You disconnected it; click **Connect** to reconnect |
+| Not a Trenino device | The port never answered the handshake and is no longer retried |
 | Unconfigured | No configuration applied |
 
 ## Applying Configuration to Device
@@ -330,7 +351,8 @@ For firmware developers implementing the trenino protocol:
 
 ### Message Format
 
-Messages are framed using COBS encoding over UART.
+Messages are framed using COBS encoding over UART. A partial frame longer than 256 bytes
+is dropped.
 
 ### Message Types
 
@@ -355,9 +377,15 @@ Messages are framed using COBS encoding over UART.
 
 ### Identity (0x00 / 0x01)
 
-The request is `[0x00][request_id u32]`, optionally followed by a flags byte. Flag bit 0
-asks the firmware to append its board id to the response; firmware that does not know the
-flag ignores it. The response is 12 bytes, or 13 when the board is reported:
+The request is `[0x00][request_id u32]`, optionally followed by a flags byte; firmware
+ignores flag bits it does not know:
+
+- Bit 0: append the board id to the response (firmware 3.6.0).
+- Bit 1: send every input's current state after the response (firmware 3.7.0).
+- Bit 2: append the board id and the device serial (firmware 3.7.0).
+
+The response is 12 bytes, 13 when the board is reported, or 17 when the serial is
+reported:
 
 ```
 Byte 0: Message type (0x01)
@@ -365,6 +393,7 @@ Bytes 1-4: request_id (uint32, little-endian)
 Bytes 5-7: Firmware version (major, minor, patch)
 Bytes 8-11: config_id (uint32, little-endian)
 Byte 12: Board id (optional; 0 = unknown)
+Bytes 13-16: Device serial (optional; uint32, little-endian, made once per board)
 ```
 
 ### Input Fault Message (0x16)
