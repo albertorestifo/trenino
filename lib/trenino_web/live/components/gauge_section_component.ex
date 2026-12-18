@@ -379,8 +379,7 @@ defmodule TreninoWeb.GaugeSectionComponent do
                 <h4 class="font-semibold break-words">{gauge.name}</h4>
                 <p class="text-xs text-muted">
                   {driver_label(gauge.driver)} · <span class="font-mono">{pins_summary(gauge)}</span>
-                  · <span class="tabular-nums">{gauge.travel}</span>
-                  steps
+                  · <span class="tabular-nums">{gauge.travel}</span> steps
                 </p>
                 <div class="mt-2">
                   <.status_chip
