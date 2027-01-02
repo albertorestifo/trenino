@@ -8,6 +8,8 @@ defmodule TreninoWeb.ScriptEditLive do
 
   use TreninoWeb, :live_view
 
+  require Logger
+
   import TreninoWeb.NavComponents
 
   alias Trenino.Hardware
@@ -98,8 +100,9 @@ defmodule TreninoWeb.ScriptEditLive do
     {:noreply, assign(socket, :form, to_form(changeset))}
   end
 
-  # A change event without the form's fields (for example from an input with no
-  # name) has nothing to validate: keep the current form and its edits.
+  # A change event without the form's fields has nothing to validate: keep the
+  # current form and its edits. The real client always sends script[name] and
+  # script[code]; Sentry TRENINO-R saw one without them from an unknown sender.
   def handle_event("validate", _params, socket), do: {:noreply, socket}
 
   # Save script
@@ -111,12 +114,14 @@ defmodule TreninoWeb.ScriptEditLive do
 
   # A submit without the form's fields cannot say what to save. Saving nothing is
   # safer than guessing from the last change event; the edits stay in the form.
-  def handle_event("save", _params, socket) do
+  def handle_event("save", params, socket) do
+    Logger.warning("Script save event without script params: #{inspect(Map.keys(params))}")
+
     {:noreply,
      put_flash(
        socket,
        :error,
-       "The script could not be saved. Reload the page and try again; your edits are still in the form."
+       "The script could not be saved. Click Save again; your edits are still in the form."
      )}
   end
 
@@ -298,9 +303,9 @@ defmodule TreninoWeb.ScriptEditLive do
 
     <main class="flex-1 p-4 sm:p-8">
       <div class="max-w-4xl mx-auto">
-        <%!-- Header bar: name, actions. It sits outside the form so the enable toggle,
-             an unnamed checkbox, never fires the form's phx-change; the name field and
-             the submit button join the form through their form attribute. --%>
+        <%!-- Header bar: name, actions. It sits outside the form so flipping the enable
+             toggle (an unnamed checkbox) doesn't also send a needless validate; the name
+             field and the submit button join the form through their form attribute. --%>
         <div class="flex items-center gap-3 mb-6">
           <div class="flex-1">
             <.input

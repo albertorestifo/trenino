@@ -494,6 +494,33 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       refute unknown =~ "unexpected"
     end
 
+    test "a controller gone before the apply starts is reported as a disconnect, not an error" do
+      for reason <- [:unknown_port, {:not_connected, :disconnected}] do
+        log =
+          ExUnit.CaptureLog.capture_log([level: :error], fn ->
+            send(
+              self(),
+              {:msg, TreninoWeb.ConfigurationEditLive.apply_start_failure_message("COM3", reason)}
+            )
+          end)
+
+        assert log == ""
+        assert_received {:msg, msg}
+        assert msg =~ "disconnected while the configuration was being applied"
+      end
+
+      # Unknown reasons still reach the error log (and Sentry).
+      log =
+        ExUnit.CaptureLog.capture_log([level: :error], fn ->
+          TreninoWeb.ConfigurationEditLive.apply_start_failure_message(
+            "COM3",
+            {:unexpected, :term}
+          )
+        end)
+
+      assert log =~ "Failed to apply configuration"
+    end
+
     test "input value updates" do
       input_values = %{}
       pin = 5

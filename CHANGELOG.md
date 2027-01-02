@@ -13,10 +13,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   could not be set up from the browser at all.
 - Switching a button from a keyboard key or sequence to a simulator value now clears
   the old key and sequences, so it saves instead of failing.
-- The script editor no longer crashes and reloads when you flip the Enabled switch or
-  when the page sends an incomplete change; your unsaved edits stay in the editor.
-- Unplugging a controller while a configuration is being applied now says so, instead
-  of showing a generic "could not be applied" message.
+- The script editor no longer crashes and reloads, losing unsaved edits, when the page
+  sends an incomplete change.
+- Unplugging a controller just before or while a configuration is being applied now
+  says so, instead of showing a generic "could not be applied" message.
+- MCP clients can call a tool without an `arguments` object when it takes none.
 - MCP clients that call a tool without a required argument now get a clear error
   naming the missing argument, instead of a server error.
 

@@ -143,6 +143,20 @@ defmodule Trenino.MCP.ServerTest do
       assert %{"trains" => []} = Jason.decode!(text)
     end
 
+    test "tools/call without arguments treats them as empty" do
+      message = %{
+        "jsonrpc" => "2.0",
+        "id" => 9,
+        "method" => "tools/call",
+        "params" => %{"name" => "list_trains"}
+      }
+
+      assert {:reply, response} = Server.handle_message(message)
+      refute Map.get(response.result, :isError)
+      assert [%{type: "text", text: text}] = response.result.content
+      assert %{"trains" => []} = Jason.decode!(text)
+    end
+
     test "tools/call with a missing required argument returns error content" do
       message = %{
         "jsonrpc" => "2.0",

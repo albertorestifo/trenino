@@ -46,6 +46,22 @@ defmodule Trenino.MCP.ToolRegistryTest do
                ToolRegistry.call_tool("create_element", %{})
     end
 
+    test "accepts calls that leave out arguments the tool treats as optional" do
+      {:ok, train} =
+        Trenino.Train.create_train(%{name: "Registry Train", identifiers: [%{identifier: "reg"}]})
+
+      # create_sequence without commands creates an empty sequence.
+      assert {:ok, %{sequence: %{name: "Startup"}}} =
+               ToolRegistry.call_tool("create_sequence", %{
+                 "train_id" => train.id,
+                 "name" => "Startup"
+               })
+
+      # mode defaults to simple and format_string to "{value}" in their schemas.
+      refute "mode" in required_for("create_button_binding")
+      refute "format_string" in required_for("create_display_binding")
+    end
+
     test "returns error when arguments are not a map" do
       assert {:error, "Invalid arguments for get_train: expected an object"} =
                ToolRegistry.call_tool("get_train", [1])
@@ -79,5 +95,12 @@ defmodule Trenino.MCP.ToolRegistryTest do
         ToolRegistry.call_tool("get_train", %{"train_id" => 1})
       end
     end
+  end
+
+  defp required_for(name) do
+    ToolRegistry.list_tools()
+    |> Enum.find(&(&1.name == name))
+    |> get_in([:input_schema, :required])
+    |> Enum.map(&to_string/1)
   end
 end

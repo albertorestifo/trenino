@@ -40,7 +40,7 @@ defmodule Trenino.MCP.Tools.DisplayBindingTools do
             },
             enabled: %{type: "boolean"}
           },
-          required: ["train_id", "i2c_module_id", "endpoint", "format_string"]
+          required: ["train_id", "i2c_module_id", "endpoint"]
         }
       },
       %{

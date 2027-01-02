@@ -53,7 +53,7 @@ defmodule Trenino.MCP.Tools.SequenceTools do
               }
             }
           },
-          required: ["train_id", "name", "commands"]
+          required: ["train_id", "name"]
         }
       },
       %{

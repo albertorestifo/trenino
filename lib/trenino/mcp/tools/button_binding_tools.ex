@@ -72,7 +72,7 @@ defmodule Trenino.MCP.Tools.ButtonBindingTools do
               description: "Physical button type (default: momentary)"
             }
           },
-          required: ["element_id", "input_id", "mode"]
+          required: ["element_id", "input_id"]
         }
       },
       %{
