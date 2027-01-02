@@ -994,17 +994,26 @@ defmodule TreninoWeb.ConfigurationEditLive do
     end
   end
 
-  defp apply_start_failure_message(_port, reason)
-       when reason in [
-              :no_inputs,
-              :busy,
-              :firmware_update_required,
-              :gauge_pin_conflict,
-              :too_many_modules
-            ],
-       do: configuration_failure_message(reason)
+  # The controller dropped off before the configuration could be sent: the same
+  # unplug as an in-flight :disconnected, so it gets the same message and no error log.
+  @doc false
+  @spec apply_start_failure_message(String.t(), term()) :: String.t()
+  def apply_start_failure_message(_port, reason)
+      when reason == :unknown_port or
+             (is_tuple(reason) and tuple_size(reason) == 2 and elem(reason, 0) == :not_connected),
+      do: configuration_failure_message(:disconnected)
 
-  defp apply_start_failure_message(port, reason) do
+  def apply_start_failure_message(_port, reason)
+      when reason in [
+             :no_inputs,
+             :busy,
+             :firmware_update_required,
+             :gauge_pin_conflict,
+             :too_many_modules
+           ],
+      do: configuration_failure_message(reason)
+
+  def apply_start_failure_message(port, reason) do
     Logger.error("Failed to apply configuration to #{port}: #{inspect(reason)}")
 
     "The configuration could not be applied. Check the USB cable and reconnect, then apply again."
@@ -1156,6 +1165,12 @@ defmodule TreninoWeb.ConfigurationEditLive do
   def configuration_failure_message(:firmware_update_required),
     do:
       "This configuration needs newer controller firmware: #{Hardware.gauge_firmware_version()} or newer for gauges, #{AngleSensor.firmware_version()} or newer for magnetic sensors. Update the firmware, then apply again."
+
+  # The device was unplugged (or dropped off USB) while the apply was in flight:
+  # expected user/hardware behaviour, not an app error, so nothing goes to Sentry.
+  def configuration_failure_message(:disconnected),
+    do:
+      "The controller disconnected while the configuration was being applied. Reconnect it, then apply again."
 
   def configuration_failure_message(reason) do
     Logger.error("Configuration apply failed: #{inspect(reason)}")

@@ -8,6 +8,8 @@ defmodule TreninoWeb.ScriptEditLive do
 
   use TreninoWeb, :live_view
 
+  require Logger
+
   import TreninoWeb.NavComponents
 
   alias Trenino.Hardware
@@ -98,11 +100,29 @@ defmodule TreninoWeb.ScriptEditLive do
     {:noreply, assign(socket, :form, to_form(changeset))}
   end
 
+  # A change event without the form's fields has nothing to validate: keep the
+  # current form and its edits. The real client always sends script[name] and
+  # script[code]; Sentry TRENINO-R saw one without them from an unknown sender.
+  def handle_event("validate", _params, socket), do: {:noreply, socket}
+
   # Save script
   @impl true
   def handle_event("save", %{"script" => params}, socket) do
     params = Map.put(params, "triggers", socket.assigns.triggers)
     save_script(socket, params)
+  end
+
+  # A submit without the form's fields cannot say what to save. Saving nothing is
+  # safer than guessing from the last change event; the edits stay in the form.
+  def handle_event("save", params, socket) do
+    Logger.warning("Script save event without script params: #{inspect(Map.keys(params))}")
+
+    {:noreply,
+     put_flash(
+       socket,
+       :error,
+       "The script could not be saved. Click Save again; your edits are still in the form."
+     )}
   end
 
   # Trigger management
@@ -283,55 +303,58 @@ defmodule TreninoWeb.ScriptEditLive do
 
     <main class="flex-1 p-4 sm:p-8">
       <div class="max-w-4xl mx-auto">
-        <.form for={@form} id="script-form" phx-change="validate" phx-submit="save">
-          <%!-- Header bar: name, actions --%>
-          <div class="flex items-center gap-3 mb-6">
-            <div class="flex-1">
-              <.input
-                field={@form[:name]}
-                type="text"
-                placeholder="Script name"
-                class="input input-bordered w-full text-xl font-semibold"
-              />
-            </div>
-
-            <div :if={not @new_mode} class="flex items-center gap-2">
-              <label class="label cursor-pointer gap-2">
-                <span class={[
-                  "text-sm font-medium",
-                  if(@script.enabled, do: "text-success", else: "text-muted")
-                ]}>
-                  {if @script.enabled, do: "Enabled", else: "Disabled"}
-                </span>
-                <input
-                  type="checkbox"
-                  class="toggle toggle-sm toggle-primary"
-                  checked={@script.enabled}
-                  phx-click="toggle_enabled"
-                />
-              </label>
-            </div>
-
-            <button
-              :if={not @new_mode}
-              type="button"
-              phx-click="run_now"
-              class="btn btn-outline btn-sm"
-              title="Run script manually"
-            >
-              <.icon name="hero-play" class="w-4 h-4" /> Run
-            </button>
-
-            <button type="submit" class="btn btn-primary btn-sm">
-              <.icon name="hero-check" class="w-4 h-4" />
-              {if @new_mode, do: "Create", else: "Save"}
-            </button>
-
-            <.link navigate={~p"/trains/#{@train.id}"} class="btn btn-ghost btn-sm">
-              Back
-            </.link>
+        <%!-- Header bar: name, actions. It sits outside the form so flipping the enable
+             toggle (an unnamed checkbox) doesn't also send a needless validate; the name
+             field and the submit button join the form through their form attribute. --%>
+        <div class="flex items-center gap-3 mb-6">
+          <div class="flex-1">
+            <.input
+              field={@form[:name]}
+              form="script-form"
+              type="text"
+              placeholder="Script name"
+              class="input input-bordered w-full text-xl font-semibold"
+            />
           </div>
 
+          <div :if={not @new_mode} class="flex items-center gap-2">
+            <label class="label cursor-pointer gap-2">
+              <span class={[
+                "text-sm font-medium",
+                if(@script.enabled, do: "text-success", else: "text-muted")
+              ]}>
+                {if @script.enabled, do: "Enabled", else: "Disabled"}
+              </span>
+              <input
+                type="checkbox"
+                class="toggle toggle-sm toggle-primary"
+                checked={@script.enabled}
+                phx-click="toggle_enabled"
+              />
+            </label>
+          </div>
+
+          <button
+            :if={not @new_mode}
+            type="button"
+            phx-click="run_now"
+            class="btn btn-outline btn-sm"
+            title="Run script manually"
+          >
+            <.icon name="hero-play" class="w-4 h-4" /> Run
+          </button>
+
+          <button type="submit" form="script-form" class="btn btn-primary btn-sm">
+            <.icon name="hero-check" class="w-4 h-4" />
+            {if @new_mode, do: "Create", else: "Save"}
+          </button>
+
+          <.link navigate={~p"/trains/#{@train.id}"} class="btn btn-ghost btn-sm">
+            Back
+          </.link>
+        </div>
+
+        <.form for={@form} id="script-form" phx-change="validate" phx-submit="save">
           <%!-- Code editor --%>
           <div class="bg-base-200/50 rounded-xl p-4 mb-4">
             <div class="flex items-center justify-between mb-2">

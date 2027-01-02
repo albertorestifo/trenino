@@ -112,7 +112,12 @@ defmodule TreninoWeb.ScriptEditLiveTest do
 
       assert html =~ "The script could not be created"
       # Shown under the name field, which the message tells the user to fix.
-      assert has_element?(view, "#script-form", "is already used by another script on this train")
+      assert has_element?(
+               view,
+               ".fieldset:has(input[name='script[name]'])",
+               "is already used by another script on this train"
+             )
+
       assert length(TrainContext.list_scripts(train.id)) == 1
     end
 
@@ -214,6 +219,56 @@ defmodule TreninoWeb.ScriptEditLiveTest do
       html = view |> element("input[phx-click='toggle_enabled']") |> render_click()
       assert html =~ "Script enabled"
       assert {:ok, %Script{enabled: true}} = TrainContext.get_script(script.id)
+    end
+
+    test "the toggle sits outside the script form, so it never sends the form's change event",
+         %{conn: conn, train: train} do
+      script = script_fixture(train)
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}/scripts/#{script.id}")
+
+      # An unnamed checkbox inside a phx-change form makes the client push "validate"
+      # on every toggle. Outside the form (and not tied to it by a form attribute), it
+      # only sends its phx-click.
+      assert has_element?(view, "input[phx-click='toggle_enabled']:not([form])")
+      refute has_element?(view, "#script-form input[phx-click='toggle_enabled']")
+
+      # The name field and Save button still belong to the script form.
+      assert has_element?(view, "input[name='script[name]'][form='script-form']")
+      assert has_element?(view, "button[type='submit'][form='script-form']", "Save")
+    end
+
+    test "a change event without script params keeps the view and its edits", %{
+      conn: conn,
+      train: train
+    } do
+      script = script_fixture(train)
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}/scripts/#{script.id}")
+
+      view |> form("#script-form", script: %{name: "Doors edited"}) |> render_change()
+
+      # What the client sends for a change from an unnamed input: no form fields.
+      render_change(view, "validate", %{"_target" => ["undefined"]})
+      render_change(view, "validate", %{})
+
+      assert has_element?(view, "input[name='script[name]'][value='Doors edited']")
+      assert has_element?(view, "textarea[name='script[code]']", "function on_change(event) end")
+    end
+
+    test "a submit without script params saves nothing and keeps the edits", %{
+      conn: conn,
+      train: train
+    } do
+      script = script_fixture(train)
+      {:ok, view, _} = live(conn, ~p"/trains/#{train.id}/scripts/#{script.id}")
+
+      view |> form("#script-form", script: %{name: "Doors edited"}) |> render_change()
+      reject(ScriptRunner, :reload_scripts, 0)
+
+      html = render_submit(view, "save", %{})
+
+      assert html =~ "The script could not be saved"
+      assert has_element?(view, "input[name='script[name]'][value='Doors edited']")
+      assert {:ok, %Script{name: "Doors"}} = TrainContext.get_script(script.id)
     end
 
     test "Run triggers the script and refreshes the console", %{conn: conn, train: train} do

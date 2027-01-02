@@ -67,8 +67,9 @@ defmodule Trenino.MCP.Server do
     {:ok, %{tools: tools}}
   end
 
-  defp dispatch("tools/call", %{"name" => name, "arguments" => arguments}) do
-    case ToolRegistry.call_tool(name, arguments) do
+  # MCP makes `arguments` optional; ToolRegistry treats a missing one as `{}`.
+  defp dispatch("tools/call", %{"name" => name} = params) when is_binary(name) do
+    case ToolRegistry.call_tool(name, Map.get(params, "arguments")) do
       {:ok, result} ->
         case encode_result(result) do
           {:ok, text} ->
@@ -89,7 +90,7 @@ defmodule Trenino.MCP.Server do
   end
 
   defp dispatch("tools/call", _params) do
-    {:error, -32_602, "Invalid params: name and arguments required"}
+    {:error, -32_602, "Invalid params: name required"}
   end
 
   defp dispatch("ping", _params) do
