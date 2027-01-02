@@ -86,7 +86,7 @@ defmodule Trenino.MixProject do
       {:circuits_uart, "~> 1.5"},
       {:req, "~> 0.7.4"},
       {:mint_web_socket, "~> 1.0"},
-      {:lua, "~> 1.0.1"},
+      {:lua, "~> 1.1.0"},
       {:polymorphic_embed, "~> 5.0"},
       {:mimic, "~> 2.0", only: :test},
       {:usage_rules, "~> 1.2", only: :dev},

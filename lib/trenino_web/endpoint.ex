@@ -1,7 +1,4 @@
 defmodule TreninoWeb.Endpoint do
-  # Sentry's logger handler ignores the :bandit log domain, so exceptions raised
-  # while serving a request (controllers, /mcp) are only reported through this.
-  use Sentry.PlugCapture
   use Phoenix.Endpoint, otp_app: :trenino
 
   alias TreninoWeb.Plugs.LocalOnly
@@ -58,6 +55,9 @@ defmodule TreninoWeb.Endpoint do
     pass: ["*/*"],
     json_decoder: Phoenix.json_library()
 
+  # Adds request metadata to Sentry events. Crashes while serving a request are
+  # reported by Sentry.LoggerHandler from Bandit's log, so Sentry.PlugCapture
+  # would report them twice.
   plug Sentry.PlugContext
 
   plug Plug.MethodOverride

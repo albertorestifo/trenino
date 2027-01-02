@@ -66,8 +66,8 @@ defmodule Trenino.SentryFilter do
       Windows when the webview reloads or closes), so OTP logs a crash report.
     * A `Bandit.TransportError` for a client closure, raised by `Plug.Conn`
       when Bandit cannot write a response because the client already closed
-      the socket. Bandit itself stays silent about these; only
-      `Sentry.PlugCapture` reports them.
+      the socket. Bandit itself stays silent about these by default, so this
+      covers code that catches and reports one itself.
     * OTP's own stdout writers failing on Windows with an OS device error,
       such as the closed pipe error `:"The pipe is being closed.\\r\\n"`
       (ERROR_NO_DATA), in any language Windows reports it in. The Tauri

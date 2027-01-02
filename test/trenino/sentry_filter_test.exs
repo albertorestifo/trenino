@@ -207,7 +207,7 @@ defmodule Trenino.SentryFilterTest do
     end
 
     test "drops a Bandit.TransportError for a client that closed the socket" do
-      # As reported by Sentry.PlugCapture (Sentry issue TRENINO-F).
+      # As first reported by Sentry.PlugCapture (Sentry issue TRENINO-F).
       exception = %Bandit.TransportError{message: "Unrecoverable error: closed", error: :closed}
 
       assert SentryFilter.drop?(Event.transform_exception(exception, []))
