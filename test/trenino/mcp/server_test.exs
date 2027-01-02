@@ -143,6 +143,23 @@ defmodule Trenino.MCP.ServerTest do
       assert %{"trains" => []} = Jason.decode!(text)
     end
 
+    test "tools/call with a missing required argument returns error content" do
+      message = %{
+        "jsonrpc" => "2.0",
+        "id" => 8,
+        "method" => "tools/call",
+        "params" => %{
+          "name" => "get_train",
+          "arguments" => %{}
+        }
+      }
+
+      assert {:reply, response} = Server.handle_message(message)
+      assert response.result.isError == true
+      assert [%{type: "text", text: text}] = response.result.content
+      assert text =~ "Missing required argument(s) for get_train: train_id"
+    end
+
     test "tools/call with unknown tool returns error content" do
       message = %{
         "jsonrpc" => "2.0",

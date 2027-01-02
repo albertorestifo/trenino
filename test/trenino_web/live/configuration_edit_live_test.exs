@@ -470,6 +470,21 @@ defmodule TreninoWeb.ConfigurationEditLiveTest do
       assert_received {:msg, msg}
       assert msg =~ "still being applied"
 
+      # Unplugging the controller mid-apply is expected, not an app error: it must not reach Sentry.
+      disconnected =
+        ExUnit.CaptureLog.capture_log([level: :error], fn ->
+          send(
+            self(),
+            {:disconnected_msg,
+             ConfigurationEditLive.configuration_failure_message(:disconnected)}
+          )
+        end)
+
+      assert disconnected == ""
+      assert_received {:disconnected_msg, disconnected_msg}
+      assert disconnected_msg =~ "disconnected while the configuration was being applied"
+      assert disconnected_msg =~ "Reconnect it, then apply again"
+
       firmware = ConfigurationEditLive.configuration_failure_message(:firmware_update_required)
       assert firmware =~ "3.3.0 or newer for gauges"
       refute firmware =~ "Stepper"

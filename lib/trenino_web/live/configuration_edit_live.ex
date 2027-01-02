@@ -1157,6 +1157,12 @@ defmodule TreninoWeb.ConfigurationEditLive do
     do:
       "This configuration needs newer controller firmware: #{Hardware.gauge_firmware_version()} or newer for gauges, #{AngleSensor.firmware_version()} or newer for magnetic sensors. Update the firmware, then apply again."
 
+  # The device was unplugged (or dropped off USB) while the apply was in flight:
+  # expected user/hardware behaviour, not an app error, so nothing goes to Sentry.
+  def configuration_failure_message(:disconnected),
+    do:
+      "The controller disconnected while the configuration was being applied. Reconnect it, then apply again."
+
   def configuration_failure_message(reason) do
     Logger.error("Configuration apply failed: #{inspect(reason)}")
     "The configuration could not be applied. Check the USB cable and reconnect, then apply again."

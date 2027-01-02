@@ -32,6 +32,7 @@ Mimic.copy(Trenino.Serial.Connection)
 Mimic.copy(Trenino.Hardware)
 Mimic.copy(Trenino.Hardware.ConfigurationManager)
 Mimic.copy(Trenino.Keyboard)
+Mimic.copy(Trenino.MCP.Tools.TrainTools)
 
 # Build a pre-migrated template SQLite file once. Async DataCase tests
 # copy it to get an isolated per-test DB without paying the migration cost.
